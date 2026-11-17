@@ -27,6 +27,7 @@ use crate::encryption::decrypt::{CryptoContext, read_and_decrypt};
 use crate::errors::{ParquetError, Result};
 use crate::file::metadata::page_index::RowGroupPageIndex;
 use crate::file::metadata::thrift::PageHeader;
+use crate::file::page_cache::PageCache;
 use crate::file::page_index::offset_index::PageLocation;
 use crate::file::statistics;
 use crate::file::{
@@ -397,11 +398,15 @@ impl<R: 'static + ChunkReader> RowGroupReader for SerializedRowGroupReader<'_, R
 }
 
 /// Decodes a [`Page`] from the provided `buffer`
+///
+/// With `page_cache`, the cache of the page's file and the offset of `buffer` in it, a compressed
+/// page is taken decompressed from the cache, else decompressed and offered to it.
 pub(crate) fn decode_page(
     page_header: PageHeader,
     buffer: Bytes,
     physical_type: Type,
     decompressor: Option<&mut Box<dyn Codec>>,
+    page_cache: Option<(&dyn PageCache, u64)>,
 ) -> Result<Page> {
     // Verify the 32-bit CRC checksum of the page
     #[cfg(feature = "crc")]
@@ -453,25 +458,38 @@ pub(crate) fn decode_page(
             if offset > buffer.len() || offset > uncompressed_page_size {
                 return Err(general_err!("Invalid page header"));
             }
-            let decompressed_size = uncompressed_page_size - offset;
-            let mut decompressed = Vec::with_capacity(uncompressed_page_size);
-            decompressed.extend_from_slice(&buffer[..offset]);
-            // decompressed size of zero corresponds to a page with no non-null values
-            // see https://github.com/apache/parquet-format/blob/master/README.md#data-pages
-            if decompressed_size > 0 {
-                let compressed = &buffer[offset..];
-                decompressor.decompress(compressed, &mut decompressed, Some(decompressed_size))?;
-            }
+            match page_cache.and_then(|(cache, at)| cache.get(at)) {
+                Some(page) if page.len() == uncompressed_page_size => page,
+                _ => {
+                    let decompressed_size = uncompressed_page_size - offset;
+                    let mut decompressed = Vec::with_capacity(uncompressed_page_size);
+                    decompressed.extend_from_slice(&buffer[..offset]);
+                    // decompressed size of zero corresponds to a page with no non-null values
+                    // see https://github.com/apache/parquet-format/blob/master/README.md#data-pages
+                    if decompressed_size > 0 {
+                        let compressed = &buffer[offset..];
+                        decompressor.decompress(
+                            compressed,
+                            &mut decompressed,
+                            Some(decompressed_size),
+                        )?;
+                    }
 
-            if decompressed.len() != uncompressed_page_size {
-                return Err(general_err!(
-                    "Actual decompressed size doesn't match the expected one ({} vs {})",
-                    decompressed.len(),
-                    uncompressed_page_size
-                ));
-            }
+                    if decompressed.len() != uncompressed_page_size {
+                        return Err(general_err!(
+                            "Actual decompressed size doesn't match the expected one ({} vs {})",
+                            decompressed.len(),
+                            uncompressed_page_size
+                        ));
+                    }
 
-            Bytes::from(decompressed)
+                    let decompressed = Bytes::from(decompressed);
+                    if let Some((cache, at)) = page_cache {
+                        cache.offer(at, &decompressed);
+                    }
+                    decompressed
+                }
+            }
         }
         _ => buffer,
     };
@@ -604,6 +622,20 @@ pub(crate) struct SerializedPageReaderContext {
     pub(crate) crypto_context: Option<Arc<CryptoContext>>,
 }
 
+impl SerializedPageReaderContext {
+    /// Whether the column chunk's pages are encrypted.
+    fn is_encrypted(&self) -> bool {
+        #[cfg(feature = "encryption")]
+        {
+            self.crypto_context.is_some()
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            false
+        }
+    }
+}
+
 /// A serialized implementation for Parquet [`PageReader`].
 pub struct SerializedPageReader<R: ChunkReader> {
     /// The chunk reader
@@ -622,6 +654,9 @@ pub struct SerializedPageReader<R: ChunkReader> {
     state: SerializedPageReaderState,
 
     context: SerializedPageReaderContext,
+
+    /// The decompressed pages of this column chunk's file, if the caller keeps them.
+    page_cache: Option<Arc<dyn PageCache>>,
 }
 
 impl<R: ChunkReader> SerializedPageReader<R> {
@@ -725,7 +760,16 @@ impl<R: ChunkReader> SerializedPageReader<R> {
             state,
             physical_type: meta.column_type(),
             context,
+            page_cache: None,
         })
+    }
+
+    /// Takes the decompressed pages this reader reads from `cache`, the cache of the pages of the
+    /// file it reads, and offers it those it decompresses. Pages of encrypted column chunks are
+    /// not cached.
+    pub fn with_page_cache(mut self, cache: Option<Arc<dyn PageCache>>) -> Self {
+        self.page_cache = cache;
+        self
     }
 
     /// Similar to `peek_next_page`, but returns the offset of the next page instead of the page metadata.
@@ -973,6 +1017,10 @@ pub(crate) fn verify_page_size(
 
 impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
     fn get_next_page(&mut self) -> Result<Option<Page>> {
+        let page_cache = match (&self.page_cache, self.decompressor.is_some()) {
+            (Some(cache), true) if !self.context.is_encrypted() => Some(cache.as_ref()),
+            _ => None,
+        };
         loop {
             let page = match &mut self.state {
                 SerializedPageReaderState::Values {
@@ -1026,6 +1074,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         buffer,
                         self.physical_type,
                         self.decompressor.as_mut(),
+                        page_cache.map(|cache| (cache, data_start)),
                     )?;
                     if page.is_data_page() {
                         *page_index += 1;
@@ -1065,11 +1114,13 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                     if !is_dictionary_page {
                         *page_index += 1;
                     }
+                    let data_start = front.offset as u64 + offset as u64;
                     decode_page(
                         header,
                         bytes,
                         self.physical_type,
                         self.decompressor.as_mut(),
+                        page_cache.map(|cache| (cache, data_start)),
                     )?
                 }
             };
@@ -1253,6 +1304,10 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
         let Some(deferred) = self.deferred_dictionary.take() else {
             return Ok(None);
         };
+        let page_cache = match (&self.page_cache, self.decompressor.is_some()) {
+            (Some(cache), true) if !self.context.is_encrypted() => Some(cache.as_ref()),
+            _ => None,
+        };
         let page = match deferred {
             DeferredDictionaryPage::Header { data_start, header } => {
                 let data_len = header.compressed_page_size as usize;
@@ -1263,6 +1318,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                     buffer,
                     self.physical_type,
                     self.decompressor.as_mut(),
+                    page_cache.map(|cache| (cache, data_start)),
                 )?
             }
             DeferredDictionaryPage::Location(front) => {
@@ -1272,11 +1328,13 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                     read_page_header_len_from_bytes(&self.context, buffer.as_ref(), 0, true)?;
                 let bytes = buffer.slice(offset..);
                 let bytes = self.context.decrypt_page_data(bytes, 0, true)?;
+                let data_start = front.offset as u64 + offset as u64;
                 decode_page(
                     header,
                     bytes,
                     self.physical_type,
                     self.decompressor.as_mut(),
+                    page_cache.map(|cache| (cache, data_start)),
                 )?
             }
         };
@@ -1343,7 +1401,7 @@ mod tests {
         };
 
         let buffer = Bytes::new();
-        let err = decode_page(page_header, buffer, Type::INT32, None).unwrap_err();
+        let err = decode_page(page_header, buffer, Type::INT32, None, None).unwrap_err();
         assert!(
             err.to_string()
                 .contains("DataPage v2 header contains implausible values")
@@ -1363,7 +1421,8 @@ mod tests {
             data_page_header_v2: None,
         };
         let buffer = Bytes::new();
-        let err = decode_page(page_header.clone(), buffer.clone(), Type::INT32, None).unwrap_err();
+        let err =
+            decode_page(page_header.clone(), buffer.clone(), Type::INT32, None, None).unwrap_err();
         assert_eq!(
             err.to_string(),
             "Parquet error: Page type INDEX_PAGE is not supported"
@@ -1379,7 +1438,7 @@ mod tests {
             is_compressed: None,
             statistics: None,
         });
-        let err = decode_page(page_header, buffer, Type::INT32, None).unwrap_err();
+        let err = decode_page(page_header, buffer, Type::INT32, None, None).unwrap_err();
         assert!(
             err.to_string()
                 .contains("DataPage v2 header contains implausible values")

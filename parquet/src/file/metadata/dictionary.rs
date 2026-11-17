@@ -122,6 +122,7 @@ pub(crate) fn decode_dictionary_page(
         page_buf,
         column_descriptor.physical_type(),
         decompressor.as_mut(),
+        None,
     )?;
     let Page::DictionaryPage {
         buf,

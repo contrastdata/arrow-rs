@@ -37,6 +37,7 @@ use crate::arrow::schema::ParquetField;
 use crate::errors::ParquetError;
 use crate::file::metadata::page_index::RowGroupPageIndex;
 use crate::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
+use crate::file::page_cache::PageCache;
 use crate::util::push_buffers::PushBuffers;
 use bytes::Bytes;
 use data::DataRequest;
@@ -206,6 +207,9 @@ pub(crate) struct RowGroupReaderBuilder {
     /// What each decoding stage fetches. Kept here because the filter is
     /// moved out of the builder while a row group is decoded.
     stages: Arc<StageSchedule>,
+
+    /// The decompressed pages of the file, if the caller keeps them.
+    page_cache: Option<Arc<dyn PageCache>>,
 }
 
 /// The parts of a [`RowGroupReaderBuilder`] needed to rebuild it, recovered by
@@ -225,6 +229,7 @@ pub(crate) struct RowGroupReaderBuilderParts {
     /// Bytes already pushed into the decoder, carried across a rebuild so they
     /// are not re-requested.
     pub buffers: PushBuffers,
+    pub page_cache: Option<Arc<dyn PageCache>>,
 }
 
 impl RowGroupReaderBuilder {
@@ -240,6 +245,7 @@ impl RowGroupReaderBuilder {
         max_predicate_cache_size: usize,
         buffers: PushBuffers,
         row_selection_policy: RowSelectionPolicy,
+        page_cache: Option<Arc<dyn PageCache>>,
     ) -> Self {
         let (predicate_projections, cache_projection) = match &filter {
             Some(filter) => (
@@ -271,6 +277,7 @@ impl RowGroupReaderBuilder {
             state: Some(RowGroupDecoderState::Finished),
             buffers,
             stages: Arc::new(stages),
+            page_cache,
         }
     }
 
@@ -293,6 +300,7 @@ impl RowGroupReaderBuilder {
             buffers,
             // Recomputed from `filter` when the builder is rebuilt.
             stages: _,
+            page_cache,
         } = self;
         RowGroupReaderBuilderParts {
             batch_size,
@@ -303,6 +311,7 @@ impl RowGroupReaderBuilder {
             metrics,
             row_selection_policy,
             buffers,
+            page_cache,
         }
     }
 
@@ -565,6 +574,7 @@ impl RowGroupReaderBuilder {
                     &self.metadata,
                     predicate.projection(),
                     &mut self.buffers,
+                    self.page_cache.clone(),
                 )?;
 
                 let cache_options = filter_info.cache_builder().producer();
@@ -742,6 +752,7 @@ impl RowGroupReaderBuilder {
                     &self.metadata,
                     &self.projection,
                     &mut self.buffers,
+                    self.page_cache.clone(),
                 )?;
 
                 let plan = plan_builder.build();
