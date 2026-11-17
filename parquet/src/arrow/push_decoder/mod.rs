@@ -27,6 +27,7 @@ use crate::arrow::arrow_reader::{
 };
 use crate::errors::ParquetError;
 use crate::file::metadata::ParquetMetaData;
+use crate::file::page_cache::PageCache;
 pub use crate::util::push_buffers::PushBuffers;
 use arrow_array::RecordBatch;
 use bytes::Bytes;
@@ -202,6 +203,8 @@ pub type ParquetPushDecoderBuilder = ArrowReaderBuilder<PushDecoderInput>;
 pub struct PushDecoderInput {
     /// Bytes pushed into the decoder, awaiting decode.
     buffers: PushBuffers,
+    /// The decompressed pages of the file, if the caller keeps them.
+    page_cache: Option<Arc<dyn PageCache>>,
 }
 
 /// Methods for building a ParquetDecoder. See the base [`ArrowReaderBuilder`] for
@@ -242,17 +245,26 @@ impl ParquetPushDecoderBuilder {
 
     /// Provide a preexisting [`PushBuffers`] for the built decoder to read
     /// from, so bytes already fetched are not requested again.
-    pub fn with_buffers(self, buffers: PushBuffers) -> Self {
-        Self {
-            input: PushDecoderInput { buffers },
-            ..self
-        }
+    pub fn with_buffers(mut self, buffers: PushBuffers) -> Self {
+        self.input.buffers = buffers;
+        self
+    }
+
+    /// Takes decompressed pages from `cache`, the cache of the pages of the file decoded, and
+    /// offers it those the decoder decompresses. See [`PageCache`].
+    pub fn with_page_cache(mut self, cache: Option<Arc<dyn PageCache>>) -> Self {
+        self.input.page_cache = cache;
+        self
     }
 
     /// Create a [`ParquetPushDecoder`] with the configured options
     pub fn build(self) -> Result<ParquetPushDecoder, ParquetError> {
         let Self {
-            input: PushDecoderInput { buffers },
+            input:
+                PushDecoderInput {
+                    buffers,
+                    page_cache,
+                },
             metadata: parquet_metadata,
             schema,
             fields,
@@ -288,6 +300,7 @@ impl ParquetPushDecoderBuilder {
             max_predicate_cache_size,
             buffers,
             row_selection_policy,
+            page_cache,
         );
 
         // Initialize the decoder with the configured options
@@ -332,6 +345,7 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
         metrics,
         row_selection_policy,
         buffers,
+        page_cache,
     } = reader_builder;
 
     ArrowReaderBuilder {
@@ -356,6 +370,7 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
     // Carry the decoder's already-fetched bytes across the rebuild so the new
     // decoder does not re-request them.
     .with_buffers(buffers)
+    .with_page_cache(page_cache)
 }
 
 /// A push based Parquet Decoder
@@ -2249,6 +2264,98 @@ mod test {
         let batch1 = concat_batches(&batches1[0].schema(), &batches1).unwrap();
         assert_eq!(batch1, TEST_BATCH.slice(200, 200).project(&[0]).unwrap());
         expect_finished(decoder.try_next_reader());
+    }
+
+    /// Pages kept by their offset, counting what the decoder asks for and offers.
+    #[derive(Debug, Default)]
+    struct CountingPageCache {
+        pages: std::sync::Mutex<std::collections::HashMap<u64, Bytes>>,
+        hits: std::sync::atomic::AtomicUsize,
+        offers: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::file::page_cache::PageCache for CountingPageCache {
+        fn get(&self, offset: u64) -> Option<Bytes> {
+            let page = self.pages.lock().unwrap().get(&offset).cloned();
+            if page.is_some() {
+                self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            page
+        }
+
+        fn offer(&self, offset: u64, page: &Bytes) {
+            self.offers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.pages.lock().unwrap().insert(offset, page.clone());
+        }
+    }
+
+    /// A second decode of a compressed file takes every page from the cache the first filled,
+    /// and decodes the same rows.
+    #[test]
+    fn test_decoder_page_cache() {
+        let mut output = Vec::new();
+        let props = WriterProperties::builder()
+            .set_compression(crate::basic::Compression::ZSTD(Default::default()))
+            .set_max_row_group_row_count(Some(200))
+            .set_data_page_row_count_limit(100)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(&mut output, TEST_BATCH.schema(), Some(props)).unwrap();
+        for start in (0..TEST_BATCH.num_rows()).step_by(50) {
+            writer.write(&TEST_BATCH.slice(start, 50)).unwrap();
+        }
+        writer.close().unwrap();
+        let file = Bytes::from(output);
+        let len = file.len() as u64;
+        let mut metadata_decoder = ParquetMetaDataPushDecoder::try_new(len).unwrap();
+        metadata_decoder.push_range(0..len, file.clone()).unwrap();
+        let DecodeResult::Data(metadata) = metadata_decoder.try_decode().unwrap() else {
+            panic!("expected metadata");
+        };
+        let metadata = Arc::new(metadata);
+        let cache = Arc::new(CountingPageCache::default());
+        let decode = |predicate: bool| {
+            let mut builder = ParquetPushDecoderBuilder::try_new_decoder(Arc::clone(&metadata))
+                .unwrap()
+                .with_page_cache(Some(Arc::clone(&cache) as _));
+            if predicate {
+                // A filter on "a" reads its pages through the filter's own readers.
+                let schema = builder.metadata().file_metadata().schema_descr_ptr();
+                let filter = ArrowPredicateFn::new(
+                    ProjectionMask::columns(&schema, ["a"]),
+                    |batch: RecordBatch| {
+                        gt(
+                            batch.column(0).as_primitive::<Int64Type>(),
+                            &Int64Array::new_scalar(-1),
+                        )
+                    },
+                );
+                builder = builder.with_row_filter(RowFilter::new(vec![Box::new(filter)]));
+            }
+            let mut decoder = builder.build().unwrap();
+            decoder.push_range(0..len, file.clone()).unwrap();
+            let mut batches = vec![];
+            loop {
+                match decoder.try_decode().unwrap() {
+                    DecodeResult::Data(batch) => batches.push(batch),
+                    DecodeResult::Finished => break,
+                    DecodeResult::NeedsData(ranges) => panic!("needs {ranges:?}"),
+                }
+            }
+            concat_batches(&TEST_BATCH.schema(), &batches).unwrap()
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(decode(false), *TEST_BATCH);
+        let offered = cache.offers.load(Relaxed);
+        // 3 columns x 2 row groups x 2 data pages, and the dictionary pages of each chunk.
+        assert!(offered >= 12, "{offered} pages offered");
+        assert_eq!(cache.hits.load(Relaxed), 0);
+        assert_eq!(decode(false), *TEST_BATCH);
+        assert_eq!(cache.hits.load(Relaxed), offered);
+        assert_eq!(cache.offers.load(Relaxed), offered);
+        assert_eq!(decode(true), *TEST_BATCH);
+        assert_eq!(cache.offers.load(Relaxed), offered);
     }
 
     /// Returns a batch with 400 rows, with 3 columns: "a", "b", "c"

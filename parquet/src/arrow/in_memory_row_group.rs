@@ -21,6 +21,7 @@ use crate::arrow::arrow_reader::RowSelection;
 use crate::column::page::{PageIterator, PageReader};
 use crate::errors::ParquetError;
 use crate::file::metadata::{ParquetMetaData, RowGroupMetaData};
+use crate::file::page_cache::PageCache;
 use crate::file::page_index::offset_index::OffsetIndexMetaData;
 use crate::file::reader::{ChunkReader, Length, SerializedPageReader};
 use bytes::{Buf, Bytes};
@@ -36,6 +37,8 @@ pub(crate) struct InMemoryRowGroup<'a> {
     pub(crate) row_count: usize,
     pub(crate) row_group_idx: usize,
     pub(crate) metadata: &'a ParquetMetaData,
+    /// The decompressed pages of the file, if the caller keeps them.
+    pub(crate) page_cache: Option<Arc<dyn PageCache>>,
 }
 
 /// What ranges to fetch for the columns in this row group
@@ -210,7 +213,8 @@ impl RowGroups for InMemoryRowGroup<'_> {
                     column_chunk_metadata,
                     self.row_count,
                     page_locations,
-                )?;
+                )?
+                .with_page_cache(self.page_cache.clone());
                 let page_reader = page_reader.add_crypto_context(
                     self.row_group_idx,
                     i,
