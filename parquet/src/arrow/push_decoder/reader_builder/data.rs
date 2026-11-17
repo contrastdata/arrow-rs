@@ -22,6 +22,7 @@ use crate::arrow::arrow_reader::RowSelection;
 use crate::arrow::in_memory_row_group::{ColumnChunkData, FetchRanges, InMemoryRowGroup};
 use crate::errors::ParquetError;
 use crate::file::metadata::ParquetMetaData;
+use crate::file::page_cache::PageCache;
 use crate::file::page_index::offset_index::OffsetIndexMetaData;
 use crate::file::reader::ChunkReader;
 use crate::util::push_buffers::PushBuffers;
@@ -83,6 +84,7 @@ impl DataRequest {
         parquet_metadata: &'a ParquetMetaData,
         projection: &ProjectionMask,
         buffers: &mut PushBuffers,
+        page_cache: Option<Arc<dyn PageCache>>,
     ) -> Result<InMemoryRowGroup<'a>, ParquetError> {
         let chunks = self.get_chunks(buffers)?;
 
@@ -101,6 +103,7 @@ impl DataRequest {
             offset_index: get_offset_index(parquet_metadata, row_group_idx),
             row_group_idx,
             metadata: parquet_metadata,
+            page_cache,
         };
 
         in_memory_row_group.fill_column_chunks(projection, page_start_offsets, chunks);
@@ -205,6 +208,7 @@ impl<'a> DataRequestBuilder<'a> {
             offset_index: get_offset_index(parquet_metadata, row_group_idx),
             row_group_idx,
             metadata: parquet_metadata,
+            page_cache: None,
         };
 
         let FetchRanges {
