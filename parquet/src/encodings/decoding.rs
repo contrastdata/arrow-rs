@@ -815,7 +815,6 @@ where
     }
 }
 
-
 impl<T: DataType> Decoder<T> for DeltaBitPackDecoder<T>
 where
     T::T: Default + FromPrimitive + FromBitpacked + WrappingAdd + Copy,
