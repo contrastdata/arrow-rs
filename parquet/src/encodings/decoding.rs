@@ -516,6 +516,11 @@ where
 /// [`BitReader::get_batch`] performs in one step for a 64 bit type.
 const MAX_SKIP_BUFFER_VALUES: usize = 64;
 
+/// The most values of a miniblock that [`DeltaBitPackDecoder`] decodes ahead of
+/// a read or skip that ends inside it. A multiple of 32, so that the values
+/// left in the bit reader still start on a byte.
+const MAX_DECODED_AHEAD: usize = 1024;
+
 /// Delta binary packed decoder.
 /// Supports INT32 and INT64 types.
 /// See [`DeltaBitPackEncoder`](crate::encoding::DeltaBitPackEncoder) for more
@@ -548,8 +553,15 @@ pub struct DeltaBitPackDecoder<T: DataType> {
 
     /// The first value from the block header if not consumed
     first_value: Option<T::T>,
-    /// The last value to compute offsets from
+    /// The last value decoded, which the next delta is added to
     last_value: T::T,
+
+    /// Values of the current miniblock decoded ahead of a read or skip that
+    /// ended inside it, so that the bit reader moves by whole miniblocks and
+    /// stays byte aligned; those from `decoded_offset` on are not yet returned.
+    decoded: Vec<T::T>,
+    /// The first value of `decoded` not yet returned or skipped
+    decoded_offset: usize,
 }
 
 impl<T: DataType> Default for DeltaBitPackDecoder<T>
@@ -581,7 +593,14 @@ where
             block_end_offset: 0,
             first_value: None,
             last_value: Default::default(),
+            decoded: vec![],
+            decoded_offset: 0,
         }
+    }
+
+    /// The number of values decoded ahead and not yet returned or skipped.
+    fn decoded_ahead(&self) -> usize {
+        self.decoded.len() - self.decoded_offset
     }
 
     /// Returns the current offset
@@ -664,6 +683,139 @@ where
     }
 }
 
+impl<T: DataType> DeltaBitPackDecoder<T>
+where
+    T::T: Default + FromPrimitive + FromBitpacked + WrappingAdd + Copy,
+{
+    /// The values of the current miniblock left in the bit reader and in the
+    /// page, after starting the next miniblock if the current one is done.
+    fn mini_block_values(&mut self) -> Result<usize> {
+        debug_assert_eq!(self.decoded_ahead(), 0);
+        if self.mini_block_remaining == 0 {
+            self.next_mini_block()?;
+        }
+        Ok(self.mini_block_remaining.min(self.values_left))
+    }
+
+    /// The bit width of the current miniblock.
+    fn mini_block_bit_width(&self) -> Result<usize> {
+        let bit_width = self.mini_block_bit_widths[self.mini_block_idx] as usize;
+        self.check_bit_width(bit_width)?;
+        Ok(bit_width)
+    }
+
+    /// Decodes the next `values.len()` values of the current miniblock.
+    fn decode_mini_block(&mut self, values: &mut [T::T]) -> Result<()> {
+        let bit_width = self.mini_block_bit_width()?;
+        let count = values.len();
+        // Optimization: if the bit_width for the miniblock is 0, then we can employ
+        // a faster decoding method than setting `value[i] = value[i-1] + value[i] + min_delta`.
+        // Where min_delta is 0 (all values in the miniblock are the same), we can simply
+        // set all values to `self.last_value`. In the case of non-zero min_delta (values
+        // in the mini-block form an arithmetic progression) each value can be computed via
+        // `value[i] = (i + 1) * min_delta + last_value`. In both cases we remove the
+        // dependence on the preceding value.
+        // Kudos to @pitrou for the idea https://github.com/apache/arrow/pull/49296
+        let min_delta = self.min_delta.as_i64()?;
+        if bit_width == 0 {
+            if min_delta == 0 {
+                values.fill(self.last_value);
+            } else {
+                // the c++ version multiplies min_delta by the iter index, but doing
+                // wrapping_mul through T::T was a bit slower. this is still
+                // faster than before.
+                let mut delta = self.min_delta;
+                for v in values.iter_mut() {
+                    *v = self.last_value.wrapping_add(&delta);
+                    delta = delta.wrapping_add(&self.min_delta);
+                }
+                if let Some(&last) = values.last() {
+                    self.last_value = last;
+                }
+            }
+        } else {
+            let read = self.bit_reader.get_batch(values, bit_width);
+            if read != count {
+                return Err(general_err!(
+                    "Expected to read {} values from miniblock got {}",
+                    count,
+                    read
+                ));
+            }
+            // It is OK for deltas to contain "overflowed" values after encoding,
+            // e.g. i64::MAX - i64::MIN, so we use `wrapping_add` to "overflow" again and
+            // restore original value.
+            if min_delta == 0 {
+                for v in values.iter_mut() {
+                    *v = v.wrapping_add(&self.last_value);
+                    self.last_value = *v;
+                }
+            } else {
+                for v in values.iter_mut() {
+                    *v = v
+                        .wrapping_add(&self.min_delta)
+                        .wrapping_add(&self.last_value);
+                    self.last_value = *v;
+                }
+            }
+        }
+        self.mini_block_remaining -= count;
+        Ok(())
+    }
+
+    /// Skips the next `count` values of the current miniblock: `last_value`
+    /// moves on by the sum of their deltas, `count * min_delta` plus the
+    /// bit-packed remainders, which need no running sum.
+    fn skip_mini_block(&mut self, count: usize) -> Result<()> {
+        let bit_width = self.mini_block_bit_width()?;
+        let min_delta = self.min_delta;
+        if bit_width == 0 {
+            // bit_width=0 payloads occupy zero bytes: every delta is min_delta.
+            let total = (0..count).fold(T::T::default(), |sum, _| sum.wrapping_add(&min_delta));
+            self.last_value = self.last_value.wrapping_add(&total);
+        } else {
+            let mut remainders = [T::T::default(); MAX_SKIP_BUFFER_VALUES];
+            let mut skipped = 0;
+            while skipped < count {
+                let batch = (count - skipped).min(remainders.len());
+                let read = self
+                    .bit_reader
+                    .get_batch(&mut remainders[..batch], bit_width);
+                if read != batch {
+                    return Err(general_err!(
+                        "Expected to skip {} values from mini block got {}.",
+                        batch,
+                        read
+                    ));
+                }
+                let total = remainders[..batch]
+                    .iter()
+                    .fold(T::T::default(), |sum, remainder| {
+                        sum.wrapping_add(remainder).wrapping_add(&min_delta)
+                    });
+                self.last_value = self.last_value.wrapping_add(&total);
+                skipped += batch;
+            }
+        }
+        self.mini_block_remaining -= count;
+        Ok(())
+    }
+
+    /// Decodes up to [`MAX_DECODED_AHEAD`] of the `count` values of the current
+    /// miniblock left in the page into `decoded`, for a read or skip that ends
+    /// among them.
+    fn decode_ahead(&mut self, count: usize) -> Result<()> {
+        let mut decoded = std::mem::take(&mut self.decoded);
+        decoded.clear();
+        decoded.resize(count.min(MAX_DECODED_AHEAD), T::T::default());
+        let result = self.decode_mini_block(&mut decoded);
+        self.decoded = decoded;
+        self.decoded_offset = 0;
+        result
+    }
+}
+
+
 impl<T: DataType> Decoder<T> for DeltaBitPackDecoder<T>
 where
     T::T: Default + FromPrimitive + FromBitpacked + WrappingAdd + Copy,
@@ -728,6 +880,8 @@ where
         self.values_per_mini_block = self.block_size / self.mini_blocks_per_block;
         self.mini_block_remaining = 0;
         self.mini_block_bit_widths.clear();
+        self.decoded.clear();
+        self.decoded_offset = 0;
 
         if self.values_per_mini_block % 32 != 0 {
             return Err(general_err!(
@@ -756,75 +910,25 @@ where
         }
 
         while read != to_read {
-            if self.mini_block_remaining == 0 {
-                self.next_mini_block()?;
+            let ahead = self.decoded_ahead();
+            if ahead > 0 {
+                let count = ahead.min(to_read - read);
+                let from = self.decoded_offset;
+                buffer[read..read + count].copy_from_slice(&self.decoded[from..from + count]);
+                self.decoded_offset += count;
+                read += count;
+                self.values_left -= count;
+                continue;
             }
-
-            let bit_width = self.mini_block_bit_widths[self.mini_block_idx] as usize;
-            self.check_bit_width(bit_width)?;
-            let batch_to_read = self.mini_block_remaining.min(to_read - read);
-
-            let batch_read = self
-                .bit_reader
-                .get_batch(&mut buffer[read..read + batch_to_read], bit_width);
-
-            if batch_read != batch_to_read {
-                return Err(general_err!(
-                    "Expected to read {} values from miniblock got {}",
-                    batch_to_read,
-                    batch_read
-                ));
-            }
-
-            // At this point we have read the deltas to `buffer` we now need to offset
-            // these to get back to the original values that were encoded
-            //
-            // Optimization: if the bit_width for the miniblock is 0, then we can employ
-            // a faster decoding method than setting `value[i] = value[i-1] + value[i] + min_delta`.
-            // Where min_delta is 0 (all values in the miniblock are the same), we can simply
-            // set all values to `self.last_value`. In the case of non-zero min_delta (values
-            // in the mini-block form an arithmetic progression) each value can be computed via
-            // `value[i] = (i + 1) * min_delta + last_value`. In both cases we remove the
-            // dependence on the preceding value.
-            // Kudos to @pitrou for the idea https://github.com/apache/arrow/pull/49296
-            let min_delta = self.min_delta.as_i64()?;
-            if bit_width == 0 {
-                if min_delta == 0 {
-                    buffer[read..read + batch_read].fill(self.last_value);
-                } else {
-                    // the c++ version multiplies min_delta by the iter index, but doing
-                    // wrapping_mul through T::T was a bit slower. this is still
-                    // faster than before.
-                    let mut delta = self.min_delta;
-                    for v in &mut buffer[read..read + batch_read] {
-                        *v = self.last_value.wrapping_add(&delta);
-                        delta = delta.wrapping_add(&self.min_delta);
-                    }
-
-                    self.last_value = buffer[read + batch_read - 1];
-                }
+            let count = self.mini_block_values()?;
+            if count <= to_read - read {
+                // The read takes the rest of the miniblock: decode it in place.
+                self.decode_mini_block(&mut buffer[read..read + count])?;
+                read += count;
+                self.values_left -= count;
             } else {
-                // It is OK for deltas to contain "overflowed" values after encoding,
-                // e.g. i64::MAX - i64::MIN, so we use `wrapping_add` to "overflow" again and
-                // restore original value.
-                if min_delta == 0 {
-                    for v in &mut buffer[read..read + batch_read] {
-                        *v = v.wrapping_add(&self.last_value);
-                        self.last_value = *v;
-                    }
-                } else {
-                    for v in &mut buffer[read..read + batch_read] {
-                        *v = v
-                            .wrapping_add(&self.min_delta)
-                            .wrapping_add(&self.last_value);
-                        self.last_value = *v;
-                    }
-                }
+                self.decode_ahead(count)?;
             }
-
-            read += batch_read;
-            self.mini_block_remaining -= batch_read;
-            self.values_left -= batch_read;
         }
 
         Ok(to_read)
@@ -852,75 +956,23 @@ where
             self.values_left -= 1;
         }
 
-        // See https://github.com/apache/arrow-rs/pull/9794.
-        // The parquet spec allows miniblock sizes other than the 32 and 64 this crate
-        // writes, and sizing skip_buffer off values_per_mini_block costs us the stack
-        // allocation that keeps skip fast. The buffer only exists to walk last_value
-        // forward, so keep it fixed at the widest size the common cases need and
-        // consume wider miniblocks a chunk at a time.
-        let mut skip_buffer = [T::T::default(); MAX_SKIP_BUFFER_VALUES];
         while skip < to_skip {
-            if self.mini_block_remaining == 0 {
-                self.next_mini_block()?;
+            let ahead = self.decoded_ahead();
+            if ahead > 0 {
+                let count = ahead.min(to_skip - skip);
+                self.decoded_offset += count;
+                skip += count;
+                self.values_left -= count;
+                continue;
             }
-
-            let bit_width = self.mini_block_bit_widths[self.mini_block_idx] as usize;
-            self.check_bit_width(bit_width)?;
-            let mini_block_to_skip = self.mini_block_remaining.min(to_skip - skip);
-
-            // see commentary in self.get() above regarding optimizations
-            let min_delta = self.min_delta.as_i64()?;
-            if bit_width == 0 {
-                // All remainders are zero: every delta equals min_delta exactly.
-                // Advance last_value by n * min_delta with no bit reads.
-                // When min_delta == 0 there is nothing to do: last_value is
-                // unchanged and no bytes are consumed from the bit reader.
-                if min_delta != 0 {
-                    let total = min_delta.wrapping_mul(mini_block_to_skip as i64);
-                    let step = T::T::from_i64(total)
-                        .ok_or_else(|| general_err!("delta*n overflow in skip"))?;
-                    self.last_value = self.last_value.wrapping_add(&step);
-                }
-                // bit_width=0 payloads occupy zero bytes; no bit_reader advancement needed.
+            let count = self.mini_block_values()?;
+            if count <= to_skip - skip {
+                self.skip_mini_block(count)?;
+                skip += count;
+                self.values_left -= count;
             } else {
-                // bw>0: must decode to track last_value for subsequent get() calls.
-                let mut skipped_in_mini_block = 0;
-                while skipped_in_mini_block < mini_block_to_skip {
-                    let batch_to_skip =
-                        (mini_block_to_skip - skipped_in_mini_block).min(skip_buffer.len());
-                    let skip_count = self
-                        .bit_reader
-                        .get_batch(&mut skip_buffer[0..batch_to_skip], bit_width);
-
-                    if skip_count != batch_to_skip {
-                        return Err(general_err!(
-                            "Expected to skip {} values from mini block got {}.",
-                            batch_to_skip,
-                            skip_count
-                        ));
-                    }
-
-                    if min_delta == 0 {
-                        for v in &mut skip_buffer[0..skip_count] {
-                            *v = v.wrapping_add(&self.last_value);
-                            self.last_value = *v;
-                        }
-                    } else {
-                        for v in &mut skip_buffer[0..skip_count] {
-                            *v = v
-                                .wrapping_add(&self.min_delta)
-                                .wrapping_add(&self.last_value);
-                            self.last_value = *v;
-                        }
-                    }
-
-                    skipped_in_mini_block += batch_to_skip;
-                }
+                self.decode_ahead(count)?;
             }
-
-            skip += mini_block_to_skip;
-            self.mini_block_remaining -= mini_block_to_skip;
-            self.values_left -= mini_block_to_skip;
         }
 
         Ok(to_skip)
@@ -1813,6 +1865,80 @@ mod tests {
         let data: Vec<i64> = (0..128).map(|i| i * 100).collect();
         test_skip::<Int64Type>(data.clone(), Encoding::DELTA_BINARY_PACKED, 50);
         test_skip::<Int64Type>(data, Encoding::DELTA_BINARY_PACKED, 200);
+    }
+
+    /// SplitMix64, for values without order or repetition.
+    fn mix(i: u64) -> u64 {
+        let z = i.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Reads and skips runs of random lengths through `data`, as a reader with
+    /// a row selection does, checking every value read.
+    fn test_delta_bit_packed_reads_and_skips<T: DataType>(data: Vec<T::T>) {
+        let col_descr = create_test_col_desc_ptr(-1, T::get_physical_type());
+        let mut encoder = get_encoder::<T>(Encoding::DELTA_BINARY_PACKED, &col_descr).unwrap();
+        encoder.put(&data).unwrap();
+        let bytes = encoder.flush_buffer().unwrap();
+        for seed in 0..20 {
+            let mut decoder =
+                get_decoder::<T>(col_descr.clone(), Encoding::DELTA_BINARY_PACKED).unwrap();
+            decoder.set_data(bytes.clone(), data.len()).unwrap();
+            let mut position = 0;
+            let mut step = 0;
+            while position < data.len() {
+                let random = mix(seed * 1_000_003 + step);
+                step += 1;
+                let len = (random >> 8) as usize % if random & 2 == 0 { 70 } else { 700 };
+                if random & 1 == 0 {
+                    let mut buffer = vec![T::T::default(); len];
+                    let read = decoder.get(&mut buffer).unwrap();
+                    let expected = &data[position..(position + len).min(data.len())];
+                    assert_eq!(read, expected.len());
+                    assert!(buffer[..read] == *expected, "seed {seed} at {position}");
+                    position += read;
+                } else {
+                    position += decoder.skip(len).unwrap();
+                }
+                assert_eq!(decoder.values_left(), data.len() - position);
+            }
+        }
+    }
+
+    #[test]
+    fn test_delta_bit_packed_reads_and_skips_int64() {
+        let n = 5003;
+        test_delta_bit_packed_reads_and_skips::<Int64Type>((0..n).map(|i| mix(i) as i64).collect());
+        // Sorted runs with a jump back between them, as a date within an id.
+        test_delta_bit_packed_reads_and_skips::<Int64Type>(
+            (0..n)
+                .map(|i| (i % 40) as i64 * 1_000 + (mix(i) % 900) as i64)
+                .collect(),
+        );
+        test_delta_bit_packed_reads_and_skips::<Int64Type>((0..n as i64).map(|i| i * 7).collect());
+        test_delta_bit_packed_reads_and_skips::<Int64Type>(vec![42; n as usize]);
+        test_delta_bit_packed_reads_and_skips::<Int64Type>(
+            (0..n)
+                .map(|i| if i % 3 == 0 { i64::MAX } else { i64::MIN })
+                .collect(),
+        );
+    }
+
+    #[test]
+    fn test_delta_bit_packed_reads_and_skips_int32() {
+        let n = 5003;
+        test_delta_bit_packed_reads_and_skips::<Int32Type>((0..n).map(|i| mix(i) as i32).collect());
+        test_delta_bit_packed_reads_and_skips::<Int32Type>(
+            (0..n).map(|i| 19_000 + (mix(i) % 1_827) as i32).collect(),
+        );
+        test_delta_bit_packed_reads_and_skips::<Int32Type>((0..n as i32).map(|i| i * -3).collect());
+        test_delta_bit_packed_reads_and_skips::<Int32Type>(
+            (0..n)
+                .map(|i| if i % 2 == 0 { i32::MAX } else { i32::MIN })
+                .collect(),
+        );
     }
 
     #[test]
