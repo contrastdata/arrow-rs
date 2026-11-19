@@ -202,6 +202,83 @@ impl<'a> Predicate<'a> {
     }
 }
 
+/// Whether `haystack` matches the like `pattern` as the regex of [`regex_like`]
+/// does, without compiling one: for a pattern that changes from row to row,
+/// compiling took far longer than matching. `%` matches any characters, `_`
+/// one character, and `\` makes the character after it literal, or is itself
+/// at the end of the pattern.
+///
+/// Literals and `_` match a fixed number of characters, so on a mismatch only
+/// the last `%` needs to match one more character for the rest of the pattern
+/// to be tried again.
+pub(crate) fn like_matches(haystack: &str, pattern: &str) -> bool {
+    let (h, p) = (haystack.as_bytes(), pattern.as_bytes());
+    let (mut hi, mut pi) = (0, 0);
+    // The pattern after the last `%`, and where in the haystack that `%` ends.
+    let mut resume = None;
+    loop {
+        if pi < p.len() {
+            match p[pi] {
+                b'%' => {
+                    pi += 1;
+                    if pi == p.len() {
+                        return true;
+                    }
+                    resume = Some((pi, hi));
+                    continue;
+                }
+                b'_' => {
+                    if hi < h.len() {
+                        hi += utf8_width(h[hi]);
+                        pi += 1;
+                        continue;
+                    }
+                }
+                byte if byte.is_ascii() && byte != b'\\' => {
+                    if h.get(hi) == Some(&byte) {
+                        hi += 1;
+                        pi += 1;
+                        continue;
+                    }
+                }
+                byte => {
+                    let start = if byte == b'\\' && pi + 1 < p.len() {
+                        pi + 1
+                    } else {
+                        pi
+                    };
+                    let end = start + utf8_width(p[start]);
+                    if h[hi..].starts_with(&p[start..end]) {
+                        hi += end - start;
+                        pi = end;
+                        continue;
+                    }
+                }
+            }
+        } else if hi == h.len() {
+            return true;
+        }
+        match resume {
+            Some((after, end)) if end < h.len() => {
+                let end = end + utf8_width(h[end]);
+                resume = Some((after, end));
+                (pi, hi) = (after, end);
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// The length of the UTF-8 character that starts with `byte`.
+fn utf8_width(byte: u8) -> usize {
+    match byte {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    }
+}
+
 fn equals_bytes(lhs: &[u8], rhs: &[u8], byte_eq_kernel: impl Fn((&u8, &u8)) -> bool) -> bool {
     lhs.len() == rhs.len() && zip(lhs, rhs).all(byte_eq_kernel)
 }
@@ -336,6 +413,34 @@ mod tests {
         for (like_pattern, expected_regexp) in test_cases {
             let r = regex_like(like_pattern, false).unwrap();
             assert_eq!(r.to_string(), expected_regexp);
+        }
+    }
+
+    #[test]
+    fn test_like_matches_as_regex() {
+        fn strings(alphabet: &[&str], max_len: usize) -> Vec<String> {
+            let mut all = vec![String::new()];
+            let mut last = vec![String::new()];
+            for _ in 0..max_len {
+                last = last
+                    .iter()
+                    .flat_map(|s| alphabet.iter().map(move |c| format!("{s}{c}")))
+                    .collect();
+                all.extend(last.iter().cloned());
+            }
+            all
+        }
+        let patterns = strings(&["a", "%", "_", "\\", "é"], 4);
+        let haystacks = strings(&["a", "b", "é", "\n", "%", "_", "\\"], 4);
+        for pattern in &patterns {
+            let regex = regex_like(pattern, false).unwrap();
+            for haystack in &haystacks {
+                assert_eq!(
+                    like_matches(haystack, pattern),
+                    regex.is_match(haystack),
+                    "{haystack:?} LIKE {pattern:?}"
+                );
+            }
         }
     }
 
