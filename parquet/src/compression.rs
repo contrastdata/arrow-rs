@@ -505,25 +505,36 @@ pub use lz4_codec::*;
 mod zstd_codec {
     use crate::compression::{Codec, ZstdLevel};
     use crate::errors::Result;
+    use std::cell::RefCell;
     use std::io::Cursor;
+
+    thread_local! {
+        /// The `zstd::bulk` contexts of this thread. A compression context holds a megabyte or
+        /// more once used, so codecs share their thread's instead of keeping one each: a writer
+        /// with many files open keeps a codec per column of each.
+        static CONTEXTS: RefCell<Contexts> = RefCell::new(Contexts::default());
+    }
+
+    #[derive(Default)]
+    struct Contexts {
+        /// Compression contexts by level.
+        compressors: Vec<(i32, zstd::bulk::Compressor<'static>)>,
+        decompressor: zstd::bulk::Decompressor<'static>,
+    }
 
     /// Codec for Zstandard compression algorithm.
     ///
-    /// Uses `zstd::bulk` API with reusable compressor/decompressor contexts
-    /// to avoid the overhead of reinitializing contexts for each operation.
+    /// Compresses and decompresses on `zstd::bulk` contexts reused across calls on the same
+    /// thread, to avoid the overhead of reinitializing contexts for each operation.
     pub struct ZSTDCodec {
-        compressor: zstd::bulk::Compressor<'static>,
-        decompressor: zstd::bulk::Decompressor<'static>,
+        level: i32,
     }
 
     impl ZSTDCodec {
         /// Creates new Zstandard compression codec.
         pub(crate) fn new(level: ZstdLevel) -> Self {
             Self {
-                compressor: zstd::bulk::Compressor::new(level.compression_level())
-                    .expect("valid zstd compression level"),
-                decompressor: zstd::bulk::Decompressor::new()
-                    .expect("can create zstd decompressor"),
+                level: level.compression_level(),
             }
         }
     }
@@ -549,10 +560,11 @@ mod zstd_codec {
 
             let mut cursor = Cursor::new(output_buf);
             cursor.set_position(offset as u64);
-            let len = self
-                .decompressor
-                .decompress_to_buffer(input_buf, &mut cursor)?;
-            Ok(len)
+            CONTEXTS.with_borrow_mut(|contexts| {
+                Ok(contexts
+                    .decompressor
+                    .decompress_to_buffer(input_buf, &mut cursor)?)
+            })
         }
 
         fn compress(&mut self, input_buf: &[u8], output_buf: &mut Vec<u8>) -> Result<()> {
@@ -562,8 +574,23 @@ mod zstd_codec {
 
             let mut cursor = Cursor::new(output_buf);
             cursor.set_position(offset as u64);
-            let _written = self.compressor.compress_to_buffer(input_buf, &mut cursor)?;
-            Ok(())
+            CONTEXTS.with_borrow_mut(|contexts| {
+                let compressors = &mut contexts.compressors;
+                let index = match compressors
+                    .iter()
+                    .position(|(level, _)| *level == self.level)
+                {
+                    Some(index) => index,
+                    None => {
+                        compressors.push((self.level, zstd::bulk::Compressor::new(self.level)?));
+                        compressors.len() - 1
+                    }
+                };
+                compressors[index]
+                    .1
+                    .compress_to_buffer(input_buf, &mut cursor)?;
+                Ok(())
+            })
         }
     }
 }
@@ -938,6 +965,89 @@ mod tests {
             test_codec_with_size(CodecType::ZSTD(level));
             test_codec_without_size(CodecType::ZSTD(level));
         }
+    }
+
+    /// What a codec that keeps a context of its own, as one did, makes of `inputs` at `level`.
+    fn zstd_with_own_context(level: i32, inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut compressor = zstd::bulk::Compressor::new(level).unwrap();
+        inputs
+            .iter()
+            .map(|input| compressor.compress(input).unwrap())
+            .collect()
+    }
+
+    fn zstd_inputs() -> Vec<Vec<u8>> {
+        let text = b"the quick brown fox jumps over the lazy dog ".repeat(4000);
+        vec![
+            random_bytes(100),
+            text.clone(),
+            random_bytes(100_000),
+            text[..1000].to_vec(),
+            vec![0; 1 << 20],
+        ]
+    }
+
+    #[test]
+    fn test_codec_zstd_output_is_that_of_an_own_context() {
+        let inputs = zstd_inputs();
+        let levels = [1, 3, 9, 19];
+        let mut codecs = levels
+            .iter()
+            .map(|level| {
+                let level = ZstdLevel::try_new(*level).unwrap();
+                create_codec(CodecType::ZSTD(level), &CodecOptions::default())
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        // The codecs take turns on this thread's contexts, input by input.
+        let mut outputs = vec![vec![]; levels.len()];
+        for input in &inputs {
+            for (codec, output) in codecs.iter_mut().zip(&mut outputs) {
+                let mut compressed = Vec::new();
+                codec.compress(input, &mut compressed).unwrap();
+                output.push(compressed);
+            }
+        }
+        for (level, output) in levels.iter().zip(outputs) {
+            assert_eq!(output, zstd_with_own_context(*level, &inputs));
+        }
+    }
+
+    #[test]
+    fn test_codec_zstd_on_many_threads_at_once() {
+        let inputs = zstd_inputs();
+        let expected = [1, 3]
+            .map(|level| zstd_with_own_context(level, &inputs))
+            .to_vec();
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let (inputs, expected) = (&inputs, &expected);
+                scope.spawn(move || {
+                    let level = [1, 3][thread % 2];
+                    let expected = &expected[thread % 2];
+                    let options = CodecOptions::default();
+                    let codec_type = CodecType::ZSTD(ZstdLevel::try_new(level).unwrap());
+                    let mut codecs = (0..4)
+                        .map(|_| create_codec(codec_type, &options).unwrap().unwrap())
+                        .collect::<Vec<_>>();
+                    for round in 0..20 {
+                        for (index, input) in inputs.iter().enumerate() {
+                            let codec = &mut codecs[(round + index) % 4];
+                            let mut compressed = Vec::new();
+                            codec.compress(input, &mut compressed).unwrap();
+                            assert_eq!(compressed, expected[index]);
+                            let mut decompressed = Vec::new();
+                            let size = codec
+                                .decompress(&compressed, &mut decompressed, None)
+                                .unwrap();
+                            assert_eq!(size, input.len());
+                            assert_eq!(&decompressed, input);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[test]
