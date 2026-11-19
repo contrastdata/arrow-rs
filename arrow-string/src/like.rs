@@ -21,7 +21,7 @@
 //! string predicates such as `contains`, `starts_with`, `ends_with`, and
 //! ASCII case-insensitive equality.
 
-use crate::predicate::Predicate;
+use crate::predicate::{Predicate, like_matches};
 
 use arrow_array::cast::AsArray;
 use arrow_array::*;
@@ -388,7 +388,17 @@ fn op_binary<'a>(
     r: impl Iterator<Item = Option<&'a str>>,
 ) -> Result<BooleanArray, ArrowError> {
     match op {
-        Op::Like(neg) => binary_predicate(l, r, neg, Predicate::like),
+        Op::Like(neg) => {
+            let pairs = l.zip(r);
+            let mut result = builder::BooleanBuilder::with_capacity(pairs.size_hint().0);
+            for pair in pairs {
+                match pair {
+                    (Some(l), Some(r)) => result.append_value(like_matches(l, r) != neg),
+                    _ => result.append_null(),
+                }
+            }
+            Ok(result.finish())
+        }
         Op::ILike(neg) => binary_predicate(l, r, neg, |s| Predicate::ilike(s, false)),
         Op::Contains => Ok(l.zip(r).map(|(l, r)| Some(str_contains(l?, r?))).collect()),
         Op::EqIgnoreAsciiCase => Ok(l
@@ -1593,6 +1603,26 @@ mod tests {
             assert_eq!(r.null_count(), 1);
             assert!(r.is_null(0));
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Takes too long
+    fn like_column_of_patterns() {
+        // Every row has a pattern of its own, as in a join on `s LIKE o || '_%'`:
+        // compiling a regex for each row took far longer than the matching.
+        let rows = 20_000;
+        let values = StringArray::from_iter_values((0..rows).map(|i| format!("s_{i:08}_r{i}")));
+        let patterns =
+            StringArray::from_iter_values((0..rows).map(|i| format!("s_{:08}_%", i - i % 2)));
+        let start = std::time::Instant::now();
+        let result = like(&values, &patterns).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(result.true_count(), rows / 2);
+        assert!(result.value(0) && !result.value(1));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "{rows} patterns took {elapsed:?}"
+        );
     }
 
     #[test]
