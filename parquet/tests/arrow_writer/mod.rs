@@ -64,6 +64,47 @@ fn test_delta_bit_pack_type() {
     let _ = writer.write(&record_batch);
 }
 
+#[test]
+fn byte_array_bloom_filter_matches_plain_encoding() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    let filter_bytes = |dictionary, limit| {
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(dictionary)
+            .set_dictionary_page_size_limit(limit)
+            .set_write_batch_size(2)
+            .set_bloom_filter_enabled(true)
+            .build();
+        let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Binary, true)]));
+        let mut buffer = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buffer, schema.clone(), Some(props)).unwrap();
+        for values in [
+            vec![Some(&b"a"[..]), None, Some(b"a"), Some(b"")],
+            vec![
+                Some(&b"a"[..]),
+                Some(b"long dictionary entry"),
+                Some(b"b"),
+                None,
+            ],
+            vec![Some(&b"after fallback"[..]), Some(b"b"), Some(b"c")],
+        ] {
+            let array = Arc::new(BinaryArray::from(values)) as ArrayRef;
+            writer
+                .write(&RecordBatch::try_new(schema.clone(), vec![array]).unwrap())
+                .unwrap();
+        }
+        writer.close().unwrap();
+        let bytes = Bytes::from(buffer);
+        let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+        let column = reader.metadata().row_group(0).column(0);
+        let start = column.bloom_filter_offset().unwrap() as usize;
+        bytes.slice(start..start + column.bloom_filter_length().unwrap() as usize)
+    };
+    let plain = filter_bytes(false, 1024);
+    assert_eq!(filter_bytes(true, 1024), plain);
+    assert_eq!(filter_bytes(true, 8), plain);
+}
+
 // ---------------------------------------------------------------------------
 // Heap-memory regression test for the writer's page buffering.
 //
