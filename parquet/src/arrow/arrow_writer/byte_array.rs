@@ -668,16 +668,23 @@ where
         }
     }
 
-    // encode the values into bloom filter if enabled
-    if let Some(bloom_filter) = &mut encoder.bloom_filter {
-        for idx in indices.clone() {
-            bloom_filter.insert(values.value(idx).as_ref());
+    if let Some(dict) = &mut encoder.dict_encoder {
+        let first = dict.interner.storage().values.len();
+        dict.encode(values, indices);
+        if let Some(filter) = &mut encoder.bloom_filter {
+            // Existing dictionary entries already set these bits in the row group's filter.
+            let storage = dict.interner.storage();
+            for range in &storage.values[first..] {
+                filter.insert(&storage.page[range.clone()]);
+            }
         }
-    }
-
-    match &mut encoder.dict_encoder {
-        Some(dict_encoder) => dict_encoder.encode(values, indices),
-        None => encoder.fallback.encode(values, indices),
+    } else {
+        if let Some(filter) = &mut encoder.bloom_filter {
+            for idx in indices.clone() {
+                filter.insert(values.value(idx).as_ref());
+            }
+        }
+        encoder.fallback.encode(values, indices);
     }
 }
 
