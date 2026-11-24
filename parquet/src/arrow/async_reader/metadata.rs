@@ -18,6 +18,7 @@
 use crate::arrow::async_reader::AsyncFileReader;
 use crate::errors::Result;
 use bytes::Bytes;
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use std::ops::Range;
 
@@ -71,7 +72,7 @@ pub trait MetadataFetch {
 
 impl<T: AsyncFileReader> MetadataFetch for &mut T {
     fn fetch(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes>> {
-        self.get_bytes(range)
+        super::get_metadata_bytes(&mut **self, range).boxed()
     }
 }
 

@@ -123,8 +123,9 @@ pub(crate) use writer::ThriftMetadataWriter;
 pub struct ParquetMetaData {
     /// File level metadata
     file_metadata: FileMetaData,
-    /// Row group metadata
-    row_groups: Vec<RowGroupMetaData>,
+    /// Row group metadata, which clones share: attaching a page index to a shared copy of the
+    /// metadata, as a cache holds, does not copy the metadata of every column chunk.
+    row_groups: Arc<Vec<RowGroupMetaData>>,
     /// Page level index for each page in each column chunk
     page_index: Option<Arc<dyn PageIndexProvider>>,
     /// Optional file decryptor
@@ -138,7 +139,7 @@ impl ParquetMetaData {
     pub fn new(file_metadata: FileMetaData, row_groups: Vec<RowGroupMetaData>) -> Self {
         ParquetMetaData {
             file_metadata,
-            row_groups,
+            row_groups: Arc::new(row_groups),
             page_index: None,
             #[cfg(feature = "encryption")]
             file_decryptor: None,
@@ -348,13 +349,13 @@ impl ParquetMetaDataBuilder {
 
     /// Adds a row group to the metadata
     pub fn add_row_group(mut self, row_group: RowGroupMetaData) -> Self {
-        self.0.row_groups.push(row_group);
+        Arc::make_mut(&mut self.0.row_groups).push(row_group);
         self
     }
 
     /// Sets all the row groups to the specified list
     pub fn set_row_groups(mut self, row_groups: Vec<RowGroupMetaData>) -> Self {
-        self.0.row_groups = row_groups;
+        self.0.row_groups = Arc::new(row_groups);
         self
     }
 
@@ -364,7 +365,7 @@ impl ParquetMetaDataBuilder {
     /// This can be used for more efficient creation of a new ParquetMetaData
     /// from an existing one.
     pub fn take_row_groups(&mut self) -> Vec<RowGroupMetaData> {
-        std::mem::take(&mut self.0.row_groups)
+        Arc::unwrap_or_clone(std::mem::take(&mut self.0.row_groups))
     }
 
     /// Return a reference to the current row groups
@@ -2085,9 +2086,9 @@ mod tests {
 
         // Base size without page index
         #[cfg(not(feature = "encryption"))]
-        let base_expected_size = 2766;
+        let base_expected_size = 2790;
         #[cfg(feature = "encryption")]
-        let base_expected_size = 2934;
+        let base_expected_size = 2958;
 
         assert_eq!(parquet_meta.memory_size(), base_expected_size);
 
@@ -2122,9 +2123,9 @@ mod tests {
 
         // Size with page index (includes Arc overhead plus PageIndex heap size)
         #[cfg(not(feature = "encryption"))]
-        let bigger_expected_size = 3280;
+        let bigger_expected_size = 3304;
         #[cfg(feature = "encryption")]
-        let bigger_expected_size = 3448;
+        let bigger_expected_size = 3472;
 
         // more set fields means more memory usage
         assert!(bigger_expected_size > base_expected_size);
@@ -2171,7 +2172,7 @@ mod tests {
             .set_row_groups(row_group_meta.clone())
             .build();
 
-        let base_expected_size = 2042;
+        let base_expected_size = 2066;
         assert_eq!(parquet_meta_data.memory_size(), base_expected_size);
 
         let footer_key = b"0123456789012345";
@@ -2197,7 +2198,7 @@ mod tests {
             .set_file_decryptor(Some(decryptor))
             .build();
 
-        let expected_size_with_decryptor = 3056;
+        let expected_size_with_decryptor = 3080;
         assert!(expected_size_with_decryptor > base_expected_size);
 
         assert_eq!(

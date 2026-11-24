@@ -235,7 +235,7 @@ pub(crate) fn decode_metadata(
     parquet_metadata_from_bytes(buf, options)
 }
 
-/// Parses page indexes from the provided bytes.
+/// Parses page indexes from the bytes that `index_bytes` gives for the byte range of each.
 ///
 /// Arguments
 /// * `metadata` - The footer metadata describing the page index locations.
@@ -247,16 +247,14 @@ pub(crate) fn decode_metadata(
 ///   Ignored when `column_index_policy` is [`PageIndexPolicy::Skip`].
 /// * `offset_index_mask` - The row groups and leaf columns whose offset indexes are parsed.
 ///   Ignored when `offset_index_policy` is [`PageIndexPolicy::Skip`].
-/// * `bytes` - The byte slice containing the page index data.
-/// * `start_offset` - The offset where `bytes` begin in the file.
+/// * `index_bytes` - The bytes of a range of the file that holds a selected index.
 pub(crate) fn parse_page_index(
     metadata: &ParquetMetaData,
     column_index_policy: PageIndexPolicy,
     offset_index_policy: PageIndexPolicy,
     column_index_mask: &ColumnChunkMask,
     offset_index_mask: &ColumnChunkMask,
-    bytes: &Bytes,
-    start_offset: u64,
+    index_bytes: impl Fn(Range<u64>) -> Result<Bytes>,
 ) -> Result<Option<PageIndex>> {
     let num_row_groups = metadata.num_row_groups();
     let num_columns = metadata.file_metadata().schema_descr().num_columns();
@@ -269,8 +267,7 @@ pub(crate) fn parse_page_index(
             column_index_policy,
             column_index_mask,
             &mut builder,
-            bytes,
-            start_offset,
+            &index_bytes,
         )?;
     }
     if offset_index_policy != PageIndexPolicy::Skip {
@@ -280,8 +277,7 @@ pub(crate) fn parse_page_index(
             offset_index_policy,
             offset_index_mask,
             &mut builder,
-            bytes,
-            start_offset,
+            &index_bytes,
         )?;
     }
 
@@ -298,8 +294,7 @@ fn parse_column_index(
     column_index_policy: PageIndexPolicy,
     mask: &ColumnChunkMask,
     page_index_builder: &mut PageIndexBuilder,
-    bytes: &Bytes,
-    start_offset: u64,
+    index_bytes: impl Fn(Range<u64>) -> Result<Bytes>,
 ) -> Result<()> {
     if column_index_policy == PageIndexPolicy::Skip {
         return Ok(());
@@ -309,9 +304,9 @@ fn parse_column_index(
         for col_idx in mask.column_indices(rg.num_columns()) {
             let col = rg.column(col_idx);
             if let Some(r) = col.column_index_range() {
-                let idx_bytes = get_index_bytes(bytes, start_offset, r)?;
+                let idx_bytes = index_bytes(r)?;
                 let idx =
-                    inner::parse_single_column_index(idx_bytes, metadata, col, rg_idx, col_idx)?;
+                    inner::parse_single_column_index(&idx_bytes, metadata, col, rg_idx, col_idx)?;
                 page_index_builder.put_column_index(idx, rg_idx, col_idx);
             }
         }
@@ -325,8 +320,7 @@ fn parse_offset_index(
     offset_index_policy: PageIndexPolicy,
     mask: &ColumnChunkMask,
     page_index_builder: &mut PageIndexBuilder,
-    bytes: &Bytes,
-    start_offset: u64,
+    index_bytes: impl Fn(Range<u64>) -> Result<Bytes>,
 ) -> Result<()> {
     if offset_index_policy == PageIndexPolicy::Skip {
         return Ok(());
@@ -336,9 +330,9 @@ fn parse_offset_index(
         for col_idx in mask.column_indices(rg.num_columns()) {
             let col = rg.column(col_idx);
             if let Some(r) = col.offset_index_range() {
-                let idx_bytes = get_index_bytes(bytes, start_offset, r)?;
+                let idx_bytes = index_bytes(r)?;
                 let idx =
-                    inner::parse_single_offset_index(idx_bytes, metadata, col, rg_idx, col_idx)?;
+                    inner::parse_single_offset_index(&idx_bytes, metadata, col, rg_idx, col_idx)?;
                 page_index_builder.put_offset_index(idx, rg_idx, col_idx);
             } else if offset_index_policy == PageIndexPolicy::Required {
                 return Err(general_err!("missing offset index"));
@@ -347,10 +341,4 @@ fn parse_offset_index(
     }
 
     Ok(())
-}
-
-fn get_index_bytes(bytes: &[u8], start_offset: u64, range: Range<u64>) -> Result<&[u8]> {
-    let start = usize::try_from(range.start - start_offset)?;
-    let end = usize::try_from(range.end - start_offset)?;
-    Ok(&bytes[start..end])
 }

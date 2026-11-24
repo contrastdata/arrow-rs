@@ -23,7 +23,8 @@ use crate::file::FOOTER_SIZE;
 use crate::file::metadata::page_index::PageIndex;
 use crate::file::metadata::parser::{MetadataParser, parse_page_index};
 use crate::file::metadata::{
-    ColumnChunkMask, FooterTail, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions,
+    ColumnChunkMask, ColumnChunkMetaData, FooterTail, PageIndexPolicy, ParquetMetaData,
+    ParquetMetaDataOptions,
 };
 use crate::file::reader::ChunkReader;
 use bytes::Bytes;
@@ -547,39 +548,50 @@ impl ParquetMetaDataPushDecoder {
         &mut self,
         metadata: Box<ParquetMetaData>,
     ) -> Result<DecodeResult<(Box<ParquetMetaData>, Option<PageIndex>)>> {
-        let range = range_for_page_index(
-            &metadata,
-            self.column_index_policy,
-            self.offset_index_policy,
-            &self.column_index_mask,
-            &self.offset_index_mask,
-        );
+        // With masks, only the selected indexes are asked for, rather than a range that
+        // covers them and every index between them.
+        let ranges = if self.column_index_mask.is_all() && self.offset_index_mask.is_all() {
+            range_for_page_index(
+                &metadata,
+                self.column_index_policy,
+                self.offset_index_policy,
+                &self.column_index_mask,
+                &self.offset_index_mask,
+            )
+            .into_iter()
+            .collect()
+        } else {
+            ranges_for_page_index(
+                &metadata,
+                self.column_index_policy,
+                self.offset_index_policy,
+                &self.column_index_mask,
+                &self.offset_index_mask,
+            )
+        };
 
-        let Some(page_index_range) = range else {
+        if ranges.is_empty() {
             self.state = DecodeState::Finished;
             return Ok(DecodeResult::Data((metadata, None)));
-        };
-
-        if !self.buffers.has_range(&page_index_range) {
-            self.state = DecodeState::ReadingPageIndex(metadata);
-            return Ok(DecodeResult::NeedsData(vec![page_index_range]));
         }
 
-        let buffer = match self.get_bytes(&page_index_range) {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                self.state = DecodeState::ReadingPageIndex(metadata);
-                return Err(error);
-            }
-        };
+        let missing: Vec<_> = (ranges.iter())
+            .filter(|range| !self.buffers.has_range(range))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            self.state = DecodeState::ReadingPageIndex(metadata);
+            return Ok(DecodeResult::NeedsData(missing));
+        }
+
+        let index_bytes = |range: Range<u64>| self.get_bytes(&range);
         let page_index = match parse_page_index(
             &metadata,
             self.column_index_policy,
             self.offset_index_policy,
             &self.column_index_mask,
             &self.offset_index_mask,
-            &buffer,
-            page_index_range.start,
+            index_bytes,
         ) {
             Ok(page_index) => page_index,
             Err(error) => {
@@ -663,6 +675,51 @@ pub(crate) fn range_for_page_index(
         }
     }
     range
+}
+
+/// Returns the byte ranges of the column and offset indexes that the policies and masks select,
+/// sorted, with ranges that touch or overlap merged.
+fn ranges_for_page_index(
+    metadata: &ParquetMetaData,
+    column_index_policy: PageIndexPolicy,
+    offset_index_policy: PageIndexPolicy,
+    column_index_mask: &ColumnChunkMask,
+    offset_index_mask: &ColumnChunkMask,
+) -> Vec<Range<u64>> {
+    let mut ranges = vec![];
+    let num_row_groups = metadata.num_row_groups();
+    let mut add = |policy: PageIndexPolicy,
+                   mask: &ColumnChunkMask,
+                   range: fn(&ColumnChunkMetaData) -> Option<Range<u64>>| {
+        if policy == PageIndexPolicy::Skip {
+            return;
+        }
+        for row_group in mask.row_group_indices(num_row_groups) {
+            let columns = metadata.row_group(row_group).columns();
+            for column in mask.column_indices(columns.len()) {
+                ranges.extend(range(&columns[column]));
+            }
+        }
+    };
+    add(
+        column_index_policy,
+        column_index_mask,
+        ColumnChunkMetaData::column_index_range,
+    );
+    add(
+        offset_index_policy,
+        offset_index_mask,
+        ColumnChunkMetaData::offset_index_range,
+    );
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
 }
 
 // These tests use the arrow writer to create a parquet file in memory
@@ -755,7 +812,21 @@ mod tests {
                 .with_offset_index_mask(ColumnChunkMask::row_groups_and_columns([0], [1]));
 
         let ranges = expect_needs_data(decoder.try_decode_page_index());
-        assert_eq!(ranges.len(), 1);
+        // The selected indexes alone are asked for, not a range that covers them.
+        let footer = test_metadata_without_page_index();
+        let selected: u64 = [(1, 0), (1, 2)]
+            .into_iter()
+            .filter_map(|(row_group, column)| {
+                footer
+                    .row_group(row_group)
+                    .column(column)
+                    .column_index_range()
+            })
+            .chain(footer.row_group(0).column(1).offset_index_range())
+            .map(|range| range.end - range.start)
+            .sum();
+        let requested: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        assert_eq!(requested, selected);
         push_ranges_to_metadata_decoder(&mut decoder, ranges);
 
         let (metadata, page_index) = expect_data(decoder.try_decode_page_index());
@@ -993,6 +1064,95 @@ mod tests {
         assert_eq!(metadata.row_group(0).num_rows(), 200);
         assert_eq!(metadata.row_group(1).num_rows(), 200);
         assert!(metadata.page_index().is_none()); // of course, we did not read the page index
+    }
+
+    /// The test file's metadata with its whole page index.
+    fn test_file_metadata() -> ParquetMetaData {
+        let mut decoder = ParquetMetaDataPushDecoder::try_new(test_file_len()).unwrap();
+        push_ranges_to_metadata_decoder(&mut decoder, vec![test_file_range()]);
+        expect_data(decoder.try_decode())
+    }
+
+    /// A decoder of the test file's page index from its footer, for the chunks `mask` selects.
+    fn masked_decoder(mask: ColumnChunkMask) -> ParquetMetaDataPushDecoder {
+        ParquetMetaDataPushDecoder::try_new_with_metadata(
+            test_file_len(),
+            test_metadata_without_page_index(),
+        )
+        .unwrap()
+        .with_page_index_mask(mask)
+    }
+
+    /// A masked page index asks for the indexes of the selected column chunks alone, and decodes
+    /// them as the whole page index does; the others are absent.
+    #[test]
+    fn test_masked_page_index_reads_and_decodes_selected_chunks() {
+        let full = test_file_metadata();
+        let full_index = full.page_index().unwrap();
+        let mask = ColumnChunkMask::row_groups_and_columns([1], [0, 2]);
+        let mut decoder = masked_decoder(mask.clone());
+        let ranges = expect_needs_data(decoder.try_decode());
+        let selected: Vec<_> = [0, 2]
+            .into_iter()
+            .flat_map(|column| {
+                let chunk = full.row_group(1).column(column);
+                [chunk.column_index_range(), chunk.offset_index_range()]
+            })
+            .flatten()
+            .collect();
+        // Each requested range holds selected indexes and nothing else; together they hold all.
+        assert!(ranges.windows(2).all(|pair| pair[0].end < pair[1].start));
+        let covered = |range: &Range<u64>| {
+            ranges
+                .iter()
+                .any(|r| r.start <= range.start && range.end <= r.end)
+        };
+        assert!(selected.iter().all(covered));
+        let requested: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        let wanted: u64 = selected.iter().map(|range| range.end - range.start).sum();
+        assert_eq!(requested, wanted);
+
+        push_ranges_to_metadata_decoder(&mut decoder, ranges);
+        let metadata = expect_data(decoder.try_decode());
+        let index = metadata.page_index().unwrap();
+        for row_group in 0..2 {
+            for column in 0..3 {
+                let loaded =
+                    mask.includes_row_group(row_group, 2) && mask.includes_column(column, 3);
+                let (column_index, offset_index) = (
+                    index.column_index(row_group, column),
+                    index.offset_index(row_group, column),
+                );
+                if loaded {
+                    assert_eq!(column_index, full_index.column_index(row_group, column));
+                    assert_eq!(offset_index, full_index.offset_index(row_group, column));
+                } else {
+                    assert!(column_index.is_none() && offset_index.is_none());
+                }
+            }
+        }
+        // Clones share the column chunks of the footer.
+        let footer = Arc::new(test_metadata_without_page_index());
+        let copy = footer.as_ref().clone();
+        assert!(std::ptr::eq(footer.row_groups(), copy.row_groups()));
+    }
+
+    /// The default masks read the whole page index in one range, as before them.
+    #[test]
+    fn test_unmasked_page_index_reads_one_range() {
+        let full = test_file_metadata();
+        let mut decoder = masked_decoder(ColumnChunkMask::all());
+        let ranges = expect_needs_data(decoder.try_decode());
+        let whole = range_for_page_index(
+            &test_metadata_without_page_index(),
+            PageIndexPolicy::Optional,
+            PageIndexPolicy::Optional,
+            &ColumnChunkMask::all(),
+            &ColumnChunkMask::all(),
+        );
+        assert_eq!(ranges, vec![whole.unwrap()]);
+        push_ranges_to_metadata_decoder(&mut decoder, ranges);
+        assert_eq!(expect_data(decoder.try_decode()), full);
     }
 
     static TEST_BATCH: LazyLock<RecordBatch> = LazyLock::new(|| {
