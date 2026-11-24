@@ -1383,6 +1383,23 @@ where
 /// of parquet page [`ColumnIndexMetaData`]'s to an [`ArrayRef`]
 ///
 /// The returned Array is an [`UInt64Array`]
+/// The column index of a column chunk with `num_data_pages` pages by its offset index, or
+/// [`ColumnIndexMetaData::NONE`] if its pages are not those: as when the offset index of the
+/// column chunk was not loaded with its column index (see
+/// [`ParquetMetaDataReader::with_offset_index_mask`]), which leaves it without pages. The
+/// statistics of the data pages of a column chunk then have one value per page of its offset
+/// index, unknown if they cannot be known.
+///
+/// [`ParquetMetaDataReader::with_offset_index_mask`]: crate::file::metadata::ParquetMetaDataReader::with_offset_index_mask
+fn page_column_index(index: &ColumnIndexMetaData, num_data_pages: usize) -> &ColumnIndexMetaData {
+    static NONE: ColumnIndexMetaData = ColumnIndexMetaData::NONE;
+    match index {
+        ColumnIndexMetaData::NONE => index,
+        index if index.num_pages() == num_data_pages as u64 => index,
+        _ => &NONE,
+    }
+}
+
 pub(crate) fn null_counts_page_statistics<'a, I>(iterator: I) -> Result<UInt64Array>
 where
     I: Iterator<Item = (usize, &'a ColumnIndexMetaData)>,
@@ -1839,11 +1856,14 @@ impl<'a> StatisticsConverter<'a> {
         let iter = row_group_indices.into_iter().map(|rg_index| {
             let column_page_index_per_row_group_per_column =
                 &column_page_index[*rg_index][parquet_index];
-            let num_data_pages = &column_offset_index[*rg_index][parquet_index]
+            let num_data_pages = column_offset_index[*rg_index][parquet_index]
                 .page_locations()
                 .len();
 
-            (*num_data_pages, column_page_index_per_row_group_per_column)
+            (
+                num_data_pages,
+                page_column_index(column_page_index_per_row_group_per_column, num_data_pages),
+            )
         });
 
         min_page_statistics(data_type, iter, self.physical_type)
@@ -1870,11 +1890,14 @@ impl<'a> StatisticsConverter<'a> {
         let iter = row_group_indices.into_iter().map(|rg_index| {
             let column_page_index_per_row_group_per_column =
                 &column_page_index[*rg_index][parquet_index];
-            let num_data_pages = &column_offset_index[*rg_index][parquet_index]
+            let num_data_pages = column_offset_index[*rg_index][parquet_index]
                 .page_locations()
                 .len();
 
-            (*num_data_pages, column_page_index_per_row_group_per_column)
+            (
+                num_data_pages,
+                page_column_index(column_page_index_per_row_group_per_column, num_data_pages),
+            )
         });
 
         max_page_statistics(data_type, iter, self.physical_type)
@@ -1900,11 +1923,14 @@ impl<'a> StatisticsConverter<'a> {
         let iter = row_group_indices.into_iter().map(|rg_index| {
             let column_page_index_per_row_group_per_column =
                 &column_page_index[*rg_index][parquet_index];
-            let num_data_pages = &column_offset_index[*rg_index][parquet_index]
+            let num_data_pages = column_offset_index[*rg_index][parquet_index]
                 .page_locations()
                 .len();
 
-            (*num_data_pages, column_page_index_per_row_group_per_column)
+            (
+                num_data_pages,
+                page_column_index(column_page_index_per_row_group_per_column, num_data_pages),
+            )
         });
         null_counts_page_statistics(iter)
     }
@@ -1946,6 +1972,10 @@ impl<'a> StatisticsConverter<'a> {
         let mut nulls = NullBufferBuilder::new(0);
         for rg_idx in row_group_indices {
             let page_locations = &column_offset_index[*rg_idx][parquet_index].page_locations();
+            // An offset index that was not loaded has no pages, as `page_column_index` takes it.
+            if page_locations.is_empty() {
+                continue;
+            }
 
             let row_count_per_page = page_locations
                 .windows(2)
@@ -1983,3 +2013,76 @@ impl<'a> StatisticsConverter<'a> {
 }
 
 // See tests in parquet/tests/arrow_reader/statistics.rs
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arrow::ArrowWriter;
+    use crate::file::metadata::{ColumnChunkMask, PageIndexPolicy, ParquetMetaDataReader};
+    use crate::file::properties::WriterProperties;
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+    use bytes::Bytes;
+
+    /// The statistics of the data pages of a column chunk whose column index was loaded without
+    /// its offset index are of no pages, consistently, rather than of the column index's pages
+    /// against none, or a panic.
+    #[test]
+    fn page_statistics_without_the_offset_index() {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "a",
+                Arc::new(Int64Array::from_iter_values(0..200)) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(Int64Array::from_iter_values(200..400)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(100))
+            .set_data_page_row_count_limit(10)
+            .set_write_batch_size(10)
+            .build();
+        let mut buffer = vec![];
+        let mut writer =
+            ArrowWriter::try_new(&mut buffer, batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = Bytes::from(buffer);
+        // Column indexes of both columns, the offset index of `b` alone.
+        let metadata = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .with_offset_index_mask(ColumnChunkMask::columns([1]))
+            .parse_and_finish(&file)
+            .unwrap();
+        let (column_index, offset_index) = (
+            metadata.column_index().unwrap(),
+            metadata.offset_index().unwrap(),
+        );
+        let schema = batch.schema();
+        let parquet_schema = metadata.file_metadata().schema_descr();
+        let row_groups = [0, 1];
+        for (column, pages) in [("a", 0), ("b", 20)] {
+            let converter = StatisticsConverter::try_new(column, &schema, parquet_schema).unwrap();
+            let mins = converter
+                .data_page_mins(column_index, offset_index, &row_groups)
+                .unwrap();
+            let maxes = converter
+                .data_page_maxes(column_index, offset_index, &row_groups)
+                .unwrap();
+            let nulls = converter
+                .data_page_null_counts(column_index, offset_index, &row_groups)
+                .unwrap();
+            let rows = converter
+                .data_page_row_counts(offset_index, metadata.row_groups(), &row_groups)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                [mins.len(), maxes.len(), nulls.len(), rows.len()],
+                [pages; 4],
+                "{column}"
+            );
+        }
+    }
+}
