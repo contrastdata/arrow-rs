@@ -37,6 +37,10 @@ jobs:
     container:
       image: apache/arrow-dev:amd64-conda-integration
     env:
+      # The hosted job keeps all language builds on one disk. Stack symbols and
+      # incremental objects are unnecessary for the integration executables.
+      CARGO_INCREMENTAL: "0"
+      CARGO_ENCODED_RUSTFLAGS: "-Cdebuginfo=0"
       ARROW_USE_CCACHE: OFF
       ARROW_CPP_EXE_PATH: /build/cpp/debug
       ARROW_NANOARROW_PATH: /build/nanoarrow
@@ -147,7 +151,9 @@ jobs:
           echo ""
 
       - name: Build
-        run: conda run --no-capture-output ci/scripts/integration_arrow_build.sh $PWD /build
+        run: |
+          export ARROW_CMAKE_ARGS="${ARROW_CMAKE_ARGS:-} -DCMAKE_C_FLAGS_DEBUG=-g0 -DCMAKE_CXX_FLAGS_DEBUG=-g0"
+          conda run --no-capture-output ci/scripts/integration_arrow_build.sh $PWD /build
 
       - name: Monitor disk usage - After build
         if: always()

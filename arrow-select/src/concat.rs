@@ -42,8 +42,13 @@ use arrow_buffer::{
     ScalarBuffer,
 };
 use arrow_data::transform::{Capacities, MutableArrayData};
+use arrow_data::{ByteView, MAX_INLINE_VIEW_LEN};
 use arrow_schema::{ArrowError, DataType, FieldRef, Fields, SchemaRef};
-use std::{collections::HashSet, ops::Add, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Add,
+    sync::Arc,
+};
 
 fn binary_capacity<T: ByteArrayType>(arrays: &[&dyn Array]) -> Capacities {
     let mut item_capacity = 0;
@@ -92,7 +97,42 @@ fn concat_byte_view<B: ByteViewType>(arrays: &[&dyn Array]) -> Result<ArrayRef, 
     let mut builder =
         GenericByteViewBuilder::<B>::with_capacity(arrays.iter().map(|a| a.len()).sum());
     for &array in arrays {
-        builder.append_array(array.as_byte_view());
+        let array = array.as_byte_view::<B>();
+        let buffers = array.data_buffers();
+        if array.is_empty() {
+            continue;
+        }
+        if buffers.len() <= 4 || buffers.len() <= array.len().saturating_mul(2) {
+            builder.append_array(array);
+            continue;
+        }
+        // A slice keeps its parent's buffer list. Repeatedly concatenating a small
+        // suffix would carry every preceding buffer into the next result.
+        let mut selected = Vec::new();
+        let mut remapped = HashMap::new();
+        let mut views = array.views().to_vec();
+        for (index, raw) in views.iter_mut().enumerate() {
+            if array.is_null(index) {
+                *raw = 0;
+            } else if *raw as u32 > MAX_INLINE_VIEW_LEN {
+                let view = ByteView::from(*raw);
+                let block = *remapped.entry(view.buffer_index).or_insert_with(|| {
+                    let index = selected.len() as u32;
+                    selected.push(buffers[view.buffer_index as usize].clone());
+                    index
+                });
+                *raw = view.with_buffer_index(block).as_u128();
+            }
+        }
+        // SAFETY: remapped views address the same buffers, offsets and lengths.
+        let compact = unsafe {
+            GenericByteViewArray::<B>::new_unchecked(
+                views.into(),
+                selected.into(),
+                array.nulls().cloned(),
+            )
+        };
+        builder.append_array(&compact);
     }
     Ok(Arc::new(builder.finish()))
 }
@@ -695,7 +735,7 @@ mod tests {
     use super::*;
     use arrow_array::builder::{
         GenericListBuilder, Int32Builder as Int32ArrayBuilder, Int64Builder, ListViewBuilder,
-        MapBuilder, StringBuilder, StringDictionaryBuilder,
+        MapBuilder, StringBuilder, StringDictionaryBuilder, StringViewBuilder,
     };
     use arrow_schema::{Field, Schema};
     use std::fmt::Debug;
@@ -906,6 +946,45 @@ mod tests {
         ])) as ArrayRef;
 
         assert_eq!(&arr, &expected_output);
+    }
+
+    #[test]
+    fn concat_sparse_view_slices_keeps_only_referenced_buffers() {
+        let mut builder = StringViewBuilder::new();
+        for i in 0..32 {
+            let prefix = format!("block-{i:02}-a-value-longer-than-inline");
+            let block = builder.append_block(prefix.into_bytes().into());
+            builder.try_append_view(block, 0, 22).unwrap();
+            builder.try_append_view(block, 1, 22).unwrap();
+        }
+        builder.append_value("x");
+        builder.append_null();
+        let input = builder.finish();
+        let suffix = input.slice(62, 4);
+        let empty = input.slice(0, 0);
+        let dense = StringViewArray::from(vec!["a separate longer string"]);
+        let joined = concat(&[&empty, &dense, &suffix]).unwrap();
+        let joined = joined.as_string_view();
+        assert_eq!(
+            joined.iter().collect::<Vec<_>>(),
+            dense.iter().chain(suffix.iter()).collect::<Vec<_>>()
+        );
+        assert_eq!(joined.data_buffers().len(), 2);
+        assert!(joined.data_buffers()[1].ptr_eq(&input.data_buffers()[31]));
+    }
+
+    #[test]
+    fn concat_repeated_binary_view_suffix_bounds_buffer_count() {
+        let mut retained = BinaryViewArray::from_iter_values([b"initial-long-binary".as_slice()]);
+        for id in 0..300 {
+            let bytes = format!("this is binary {id:03} material");
+            let incoming = BinaryViewArray::from_iter_values([bytes.as_bytes(); 32]);
+            let out = concat(&[&retained, &incoming]).unwrap();
+            let out = out.as_binary_view();
+            assert_eq!(out.value(out.len() - 1), bytes.as_bytes());
+            assert!(out.data_buffers().len() <= 5);
+            retained = out.slice(out.len() - 1, 1);
+        }
     }
 
     #[test]
