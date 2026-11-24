@@ -23,13 +23,14 @@
 use crate::errors::ParquetError;
 use crate::file::metadata::thrift::parquet_metadata_from_bytes;
 use crate::file::metadata::{
-    ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions,
+    ColumnChunkMask, ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions,
 };
 
 use crate::file::page_index::column_index::ColumnIndexMetaData;
 use crate::file::page_index::index_reader::{decode_column_index, decode_offset_index};
 use crate::file::page_index::offset_index::OffsetIndexMetaData;
 use bytes::Bytes;
+use std::ops::Range;
 
 /// Helper struct for metadata parsing
 ///
@@ -233,44 +234,46 @@ pub(crate) fn decode_metadata(
     parquet_metadata_from_bytes(buf, options)
 }
 
-/// Parses column index from the provided bytes and adds it to the metadata.
+/// Parses the column indexes of the column chunks `mask` selects and adds them to the metadata.
 ///
 /// Arguments
 /// * `metadata` - The ParquetMetaData to which the parsed column index will be added.
 /// * `column_index_policy` - The policy for handling column index parsing (e.g.,
 ///   Required, Optional, Skip).
-/// * `bytes` - The byte slice containing the column index data.
-/// * `start_offset` - The offset where `bytes` begin in the file.
+/// * `mask` - The column chunks whose column indexes are parsed; the others have
+///   [`ColumnIndexMetaData::NONE`].
+/// * `index_bytes` - The bytes of a range of the file that holds a column index.
 pub(crate) fn parse_column_index(
     metadata: &mut ParquetMetaData,
     column_index_policy: PageIndexPolicy,
-    bytes: &Bytes,
-    start_offset: u64,
+    mask: &ColumnChunkMask,
+    index_bytes: impl Fn(Range<u64>) -> crate::errors::Result<Bytes>,
 ) -> crate::errors::Result<()> {
     if column_index_policy == PageIndexPolicy::Skip {
         return Ok(());
     }
+    let num_row_groups = metadata.num_row_groups();
     let index = metadata
         .row_groups()
         .iter()
         .enumerate()
         .map(|(rg_idx, x)| {
+            let selected = mask.includes_row_group(rg_idx, num_row_groups);
+            let num_columns = x.columns().len();
             x.columns()
                 .iter()
                 .enumerate()
                 .map(|(col_idx, c)| match c.column_index_range() {
-                    Some(r) => {
-                        let r_start = usize::try_from(r.start - start_offset)?;
-                        let r_end = usize::try_from(r.end - start_offset)?;
+                    Some(r) if selected && mask.includes_column(col_idx, num_columns) => {
                         inner::parse_single_column_index(
-                            &bytes[r_start..r_end],
+                            &index_bytes(r)?,
                             metadata,
                             c,
                             rg_idx,
                             col_idx,
                         )
                     }
-                    None => Ok(ColumnIndexMetaData::NONE),
+                    _ => Ok(ColumnIndexMetaData::NONE),
                 })
                 .collect::<crate::errors::Result<Vec<_>>>()
         })
@@ -280,32 +283,33 @@ pub(crate) fn parse_column_index(
     Ok(())
 }
 
+/// Parses the offset indexes of the column chunks `mask` selects and adds them to the metadata;
+/// those of the others have no page locations.
 pub(crate) fn parse_offset_index(
     metadata: &mut ParquetMetaData,
     offset_index_policy: PageIndexPolicy,
-    bytes: &Bytes,
-    start_offset: u64,
+    mask: &ColumnChunkMask,
+    index_bytes: impl Fn(Range<u64>) -> crate::errors::Result<Bytes>,
 ) -> crate::errors::Result<()> {
     if offset_index_policy == PageIndexPolicy::Skip {
         return Ok(());
     }
     let row_groups = metadata.row_groups();
-    let mut all_indexes = Vec::with_capacity(row_groups.len());
+    let num_row_groups = row_groups.len();
+    let mut all_indexes = Vec::with_capacity(num_row_groups);
     for (rg_idx, x) in row_groups.iter().enumerate() {
-        let mut row_group_indexes = Vec::with_capacity(x.columns().len());
+        let selected = mask.includes_row_group(rg_idx, num_row_groups);
+        let num_columns = x.columns().len();
+        let mut row_group_indexes = Vec::with_capacity(num_columns);
         for (col_idx, c) in x.columns().iter().enumerate() {
+            if !(selected && mask.includes_column(col_idx, num_columns)) {
+                row_group_indexes.push(OffsetIndexMetaData::unloaded());
+                continue;
+            }
             let result = match c.offset_index_range() {
-                Some(r) => {
-                    let r_start = usize::try_from(r.start - start_offset)?;
-                    let r_end = usize::try_from(r.end - start_offset)?;
-                    inner::parse_single_offset_index(
-                        &bytes[r_start..r_end],
-                        metadata,
-                        c,
-                        rg_idx,
-                        col_idx,
-                    )
-                }
+                Some(r) => index_bytes(r).and_then(|bytes| {
+                    inner::parse_single_offset_index(&bytes, metadata, c, rg_idx, col_idx)
+                }),
                 None => Err(general_err!("missing offset index")),
             };
 

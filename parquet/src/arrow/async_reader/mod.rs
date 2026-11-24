@@ -178,6 +178,18 @@ pub trait AsyncFileReader: Send {
         .boxed()
     }
 
+    /// Retrieve byte ranges of the file's metadata rather than of its data: of its footer, its
+    /// page index or its Bloom filters, which a reader may fetch or cache differently from the
+    /// pages it decodes. The readers in this crate fetch these through it, so that an
+    /// implementation needs no index of where they are. The default implementation calls
+    /// [`Self::get_byte_ranges`].
+    fn get_metadata_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>>> {
+        self.get_byte_ranges(ranges)
+    }
+
     /// Return a future which results in the [`ParquetMetaData`] for this Parquet file.
     ///
     /// This is an asynchronous operation as it may involve reading the file
@@ -200,6 +212,21 @@ pub trait AsyncFileReader: Send {
     ) -> BoxFuture<'a, Result<Arc<ParquetMetaData>>>;
 }
 
+/// The bytes of `range` of the file's metadata that `reader` reads: see
+/// [`AsyncFileReader::get_metadata_ranges`].
+pub(crate) async fn get_metadata_bytes<R: AsyncFileReader + ?Sized>(
+    reader: &mut R,
+    range: Range<u64>,
+) -> Result<Bytes> {
+    let mut bytes = reader.get_metadata_ranges(vec![range]).await?;
+    match bytes.len() {
+        1 => Ok(bytes.swap_remove(0)),
+        n => Err(ParquetError::General(format!(
+            "expected the bytes of 1 metadata range, got {n}"
+        ))),
+    }
+}
+
 /// This allows Box<dyn AsyncFileReader + '_> to be used as an AsyncFileReader,
 impl AsyncFileReader for Box<dyn AsyncFileReader + '_> {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes>> {
@@ -208,6 +235,13 @@ impl AsyncFileReader for Box<dyn AsyncFileReader + '_> {
 
     fn get_byte_ranges(&mut self, ranges: Vec<Range<u64>>) -> BoxFuture<'_, Result<Vec<Bytes>>> {
         self.as_mut().get_byte_ranges(ranges)
+    }
+
+    fn get_metadata_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, Result<Vec<Bytes>>> {
+        self.as_mut().get_metadata_ranges(ranges)
     }
 
     fn get_metadata<'a>(
@@ -599,11 +633,11 @@ impl<T: AsyncFileReader + Send + 'static> ParquetRecordBatchStreamBuilder<T> {
         };
 
         let buffer = match column_metadata.bloom_filter_length() {
-            Some(length) => self.input.0.get_bytes(offset..offset + length as u64),
-            None => self
-                .input
-                .0
-                .get_bytes(offset..offset + SBBF_HEADER_SIZE_ESTIMATE as u64),
+            Some(length) => get_metadata_bytes(&mut self.input.0, offset..offset + length as u64),
+            None => get_metadata_bytes(
+                &mut self.input.0,
+                offset..offset + SBBF_HEADER_SIZE_ESTIMATE as u64,
+            ),
         }
         .await?;
 
@@ -635,10 +669,11 @@ impl<T: AsyncFileReader + Send + 'static> ParquetRecordBatchStreamBuilder<T> {
                 let bitset_length: u64 = header.num_bytes.try_into().map_err(|_| {
                     ParquetError::General("Bloom filter length is invalid".to_string())
                 })?;
-                self.input
-                    .0
-                    .get_bytes(bitset_offset..bitset_offset + bitset_length)
-                    .await?
+                get_metadata_bytes(
+                    &mut self.input.0,
+                    bitset_offset..bitset_offset + bitset_length,
+                )
+                .await?
             }
         };
         Ok(Some(Sbbf::new(&bitset)))
@@ -943,8 +978,8 @@ mod tests {
     use crate::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
     use crate::arrow::schema::virtual_type::RowNumber;
     use crate::arrow::{ArrowWriter, AsyncArrowWriter, ProjectionMask};
-    use crate::file::metadata::PageIndexPolicy;
     use crate::file::metadata::ParquetMetaDataReader;
+    use crate::file::metadata::{ColumnChunkMask, PageIndexPolicy};
     use crate::file::properties::WriterProperties;
     use arrow::compute::kernels::cmp::eq;
     use arrow::error::Result as ArrowResult;
@@ -2064,5 +2099,214 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    use arrow_array::Int64Array;
+    use arrow_array::types::Int64Type;
+    use arrow_select::concat::concat_batches;
+
+    /// A file of three Int64 columns in two row groups of pages of 10 rows, with a page index
+    /// and a Bloom filter on column `a`.
+    fn paged_file() -> Bytes {
+        let batch = RecordBatch::try_from_iter([
+            (
+                "a",
+                Arc::new(Int64Array::from_iter_values(0..200)) as ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(Int64Array::from_iter_values(200..400)) as ArrayRef,
+            ),
+            (
+                "c",
+                Arc::new(Int64Array::from_iter_values(400..600)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(100))
+            .set_data_page_row_count_limit(10)
+            .set_write_batch_size(10)
+            .set_column_bloom_filter_enabled("a".into(), true)
+            .build();
+        let mut buffer = vec![];
+        let mut writer =
+            ArrowWriter::try_new(&mut buffer, batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(buffer)
+    }
+
+    /// Columns read with a row selection decode the same rows whether their offset indexes were
+    /// loaded or left out of a page index loaded for other columns: those left out are read whole.
+    #[tokio::test]
+    async fn test_read_columns_outside_a_masked_offset_index() {
+        let data = paged_file();
+        let selection = RowSelection::from(vec![
+            RowSelector::skip(35),
+            RowSelector::select(20),
+            RowSelector::skip(100),
+            RowSelector::select(5),
+        ]);
+        let read = |mask: ColumnChunkMask| {
+            let data = data.clone();
+            let selection = selection.clone();
+            async move {
+                let options = ArrowReaderOptions::new()
+                    .with_page_index_policy(PageIndexPolicy::Required)
+                    .with_page_index_mask(mask);
+                let builder = ParquetRecordBatchStreamBuilder::new_with_options(
+                    TestReader::new(data),
+                    options,
+                )
+                .await
+                .unwrap();
+                let projection = ProjectionMask::leaves(builder.parquet_schema(), [0, 2]);
+                let offsets = builder.metadata().offset_index().unwrap().clone();
+                let batches: Vec<RecordBatch> = builder
+                    .with_projection(projection)
+                    .with_row_selection(selection)
+                    .build()
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                (
+                    concat_batches(&batches[0].schema(), &batches).unwrap(),
+                    offsets,
+                )
+            }
+        };
+        let (all, offsets) = read(ColumnChunkMask::all()).await;
+        assert!(
+            offsets
+                .iter()
+                .flatten()
+                .all(|index| !index.page_locations().is_empty())
+        );
+        let (masked, offsets) = read(ColumnChunkMask::row_groups_and_columns([1], [0])).await;
+        assert!(offsets[0][0].page_locations().is_empty());
+        assert!(offsets[1][2].page_locations().is_empty());
+        assert!(!offsets[1][0].page_locations().is_empty());
+        assert_eq!(masked.num_rows(), 25);
+        assert_eq!(masked, all);
+        let column = |name: &str| {
+            masked
+                .column_by_name(name)
+                .unwrap()
+                .as_primitive::<Int64Type>()
+                .clone()
+        };
+        let expected: Vec<i64> = (35..55).chain(155..160).collect();
+        assert_eq!(column("a").values().to_vec(), expected);
+        let expected: Vec<i64> = expected.iter().map(|v| v + 400).collect();
+        assert_eq!(column("c").values().to_vec(), expected);
+        // The synchronous reader reads them as well.
+        let options = ArrowReaderOptions::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .with_page_index_mask(ColumnChunkMask::columns([0]));
+        let builder =
+            crate::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new_with_options(
+                data.clone(),
+                options,
+            )
+            .unwrap();
+        let projection = ProjectionMask::leaves(builder.parquet_schema(), [0, 2]);
+        let batches: Vec<RecordBatch> = builder
+            .with_projection(projection)
+            .with_row_selection(selection.clone())
+            .build()
+            .unwrap()
+            .collect::<ArrowResult<_>>()
+            .unwrap();
+        assert_eq!(concat_batches(&batches[0].schema(), &batches).unwrap(), all);
+    }
+
+    /// A reader that records the ranges read through `get_metadata_ranges` apart from the rest.
+    #[derive(Clone, Default)]
+    struct MetadataReadsReader {
+        data: Bytes,
+        data_reads: Arc<Mutex<Vec<Range<u64>>>>,
+        metadata_reads: Arc<Mutex<Vec<Range<u64>>>>,
+    }
+
+    impl AsyncFileReader for MetadataReadsReader {
+        fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes>> {
+            self.data_reads.lock().unwrap().push(range.clone());
+            futures::future::ready(Ok(self
+                .data
+                .slice(range.start as usize..range.end as usize)))
+            .boxed()
+        }
+
+        fn get_metadata_ranges(
+            &mut self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'_, Result<Vec<Bytes>>> {
+            self.metadata_reads
+                .lock()
+                .unwrap()
+                .extend(ranges.iter().cloned());
+            let bytes = ranges
+                .iter()
+                .map(|range| self.data.slice(range.start as usize..range.end as usize))
+                .collect();
+            futures::future::ready(Ok(bytes)).boxed()
+        }
+
+        fn get_metadata<'a>(
+            &'a mut self,
+            _options: Option<&'a ArrowReaderOptions>,
+        ) -> BoxFuture<'a, Result<Arc<ParquetMetaData>>> {
+            let metadata = ParquetMetaDataReader::new().parse_and_finish(&self.data);
+            futures::future::ready(metadata.map(Arc::new)).boxed()
+        }
+    }
+
+    /// The readers of this crate read the page index and Bloom filters through
+    /// `get_metadata_ranges`, and only the data through `get_bytes`.
+    #[tokio::test]
+    async fn test_page_index_and_bloom_filters_are_read_as_metadata() {
+        let mut reader = MetadataReadsReader {
+            data: paged_file(),
+            ..Default::default()
+        };
+        let footer = reader.get_metadata(None).await.unwrap();
+        let mut loader = ParquetMetaDataReader::new_with_metadata(footer.as_ref().clone())
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .with_page_index_mask(ColumnChunkMask::columns([1]));
+        loader.load_page_index(&mut reader).await.unwrap();
+        let metadata = loader.finish().unwrap();
+        assert!(
+            !metadata.offset_index().unwrap()[0][1]
+                .page_locations()
+                .is_empty()
+        );
+        assert!(reader.data_reads.lock().unwrap().is_empty());
+        let index = (metadata.row_groups().iter())
+            .map(|group| group.column(1))
+            .flat_map(|chunk| [chunk.column_index_range(), chunk.offset_index_range()])
+            .flatten()
+            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+            .unwrap();
+        assert_eq!(*reader.metadata_reads.lock().unwrap(), vec![index]);
+
+        reader.metadata_reads.lock().unwrap().clear();
+        let mut builder = ParquetRecordBatchStreamBuilder::new(reader.clone())
+            .await
+            .unwrap();
+        let filter = builder
+            .get_row_group_column_bloom_filter(1, 0)
+            .await
+            .unwrap();
+        assert!(filter.unwrap().check(&150_i64));
+        let chunk = metadata.row_group(1).column(0);
+        let offset = chunk.bloom_filter_offset().unwrap() as u64;
+        let length = chunk.bloom_filter_length().unwrap() as u64;
+        assert_eq!(
+            *reader.metadata_reads.lock().unwrap(),
+            vec![offset..offset + length]
+        );
+        assert!(reader.data_reads.lock().unwrap().is_empty());
     }
 }

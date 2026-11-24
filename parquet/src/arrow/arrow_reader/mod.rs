@@ -45,8 +45,8 @@ use crate::column::page::{PageIterator, PageReader};
 use crate::encryption::decrypt::FileDecryptionProperties;
 use crate::errors::{ParquetError, Result};
 use crate::file::metadata::{
-    PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions, ParquetMetaDataReader,
-    ParquetStatisticsPolicy, RowGroupMetaData,
+    ColumnChunkMask, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions,
+    ParquetMetaDataReader, ParquetStatisticsPolicy, RowGroupMetaData,
 };
 use crate::file::reader::{ChunkReader, SerializedPageReader};
 use crate::schema::types::SchemaDescriptor;
@@ -470,6 +470,8 @@ pub struct ArrowReaderOptions {
 
     pub(crate) column_index: PageIndexPolicy,
     pub(crate) offset_index: PageIndexPolicy,
+    column_index_mask: ColumnChunkMask,
+    offset_index_mask: ColumnChunkMask,
 
     /// Options to control reading of Parquet metadata
     metadata_options: ParquetMetaDataOptions,
@@ -666,6 +668,27 @@ impl ArrowReaderOptions {
         self
     }
 
+    /// Selects the row groups and leaf columns whose column and offset indexes are read when
+    /// the page index is: see [`ParquetMetaDataReader::with_page_index_mask`].
+    pub fn with_page_index_mask(self, mask: ColumnChunkMask) -> Self {
+        self.with_column_index_mask(mask.clone())
+            .with_offset_index_mask(mask)
+    }
+
+    /// Selects the row groups and leaf columns whose column indexes are read when the column
+    /// index is: see [`ParquetMetaDataReader::with_column_index_mask`].
+    pub fn with_column_index_mask(mut self, mask: ColumnChunkMask) -> Self {
+        self.column_index_mask = mask;
+        self
+    }
+
+    /// Selects the row groups and leaf columns whose offset indexes are read when the offset
+    /// index is: see [`ParquetMetaDataReader::with_offset_index_mask`].
+    pub fn with_offset_index_mask(mut self, mask: ColumnChunkMask) -> Self {
+        self.offset_index_mask = mask;
+        self
+    }
+
     /// Provide a Parquet schema to use when decoding the metadata. The schema in the Parquet
     /// footer will be skipped.
     ///
@@ -830,6 +853,18 @@ impl ArrowReaderOptions {
         self.column_index
     }
 
+    /// The row groups and leaf columns whose offset indexes are read; see
+    /// [`Self::with_offset_index_mask`].
+    pub fn offset_index_mask(&self) -> &ColumnChunkMask {
+        &self.offset_index_mask
+    }
+
+    /// The row groups and leaf columns whose column indexes are read; see
+    /// [`Self::with_column_index_mask`].
+    pub fn column_index_mask(&self) -> &ColumnChunkMask {
+        &self.column_index_mask
+    }
+
     /// Retrieve the currently set metadata decoding options.
     pub fn metadata_options(&self) -> &ParquetMetaDataOptions {
         &self.metadata_options
@@ -876,7 +911,9 @@ impl ParquetMetaDataReader {
         {
             self = self
                 .with_column_index_policy(options.column_index_policy())
-                .with_offset_index_policy(options.offset_index_policy());
+                .with_offset_index_policy(options.offset_index_policy())
+                .with_column_index_mask(options.column_index_mask().clone())
+                .with_offset_index_mask(options.offset_index_mask().clone());
         }
 
         self
@@ -923,6 +960,8 @@ impl ArrowReaderMetadata {
         let metadata = ParquetMetaDataReader::new()
             .with_column_index_policy(options.column_index)
             .with_offset_index_policy(options.offset_index)
+            .with_column_index_mask(options.column_index_mask.clone())
+            .with_offset_index_mask(options.offset_index_mask.clone())
             .with_metadata_options(Some(options.metadata_options.clone()));
         #[cfg(feature = "encryption")]
         let metadata = metadata.with_decryption_properties(

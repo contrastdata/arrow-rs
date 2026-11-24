@@ -62,6 +62,15 @@ pub struct OffsetIndexMetaData {
 );
 
 impl OffsetIndexMetaData {
+    /// The offset index of a column chunk whose offset index was not loaded: one without page
+    /// locations, which no column chunk with an offset index has.
+    pub(crate) fn unloaded() -> Self {
+        Self {
+            page_locations: vec![],
+            unencoded_byte_array_data_bytes: None,
+        }
+    }
+
     /// Vector of [`PageLocation`] objects, one per page in the chunk.
     pub fn page_locations(&self) -> &Vec<PageLocation> {
         &self.page_locations
