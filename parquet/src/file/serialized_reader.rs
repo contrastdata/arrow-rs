@@ -674,7 +674,10 @@ impl<R: ChunkReader> SerializedPageReader<R> {
         let decompressor = create_codec(meta.compression(), props.codec_options())?;
         let (start, len) = meta.byte_range();
 
-        let state = match page_locations {
+        // A column chunk has at least one page: an offset index without page locations is that
+        // of a column chunk whose offset index was not loaded, as when a page index is loaded
+        // for other columns, and the pages are read in order.
+        let state = match page_locations.filter(|locations| !locations.is_empty()) {
             Some(locations) => {
                 // If the offset of the first page doesn't match the start of the column chunk
                 // then the preceding space must contain a dictionary page.

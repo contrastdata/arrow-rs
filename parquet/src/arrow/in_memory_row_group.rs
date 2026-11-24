@@ -46,8 +46,9 @@ pub(crate) struct InMemoryRowGroup<'a> {
 pub(crate) struct FetchRanges {
     /// The byte ranges to fetch
     pub(crate) ranges: Vec<Range<u64>>,
-    /// If `Some`, the start offsets of each page for each column chunk
-    pub(crate) page_start_offsets: Option<Vec<Vec<u64>>>,
+    /// If `Some`, the start offsets of each page for each column chunk, or `None` for a column
+    /// chunk read whole as it has no offset index
+    pub(crate) page_start_offsets: Option<Vec<Option<Vec<u64>>>>,
 }
 
 impl InMemoryRowGroup<'_> {
@@ -73,7 +74,7 @@ impl InMemoryRowGroup<'_> {
             // If we have a `RowSelection` and an `OffsetIndex` then only fetch
             // pages required for the `RowSelection`
             // Consider preallocating outer vec: https://github.com/apache/arrow-rs/issues/8667
-            let mut page_start_offsets: Vec<Vec<u64>> = vec![];
+            let mut page_start_offsets: Vec<Option<Vec<u64>>> = vec![];
 
             let ranges = self
                 .column_chunks
@@ -84,10 +85,16 @@ impl InMemoryRowGroup<'_> {
                     chunk.is_none() && projection.leaf_included(idx)
                 })
                 .flat_map(|(idx, (_chunk, chunk_meta))| {
+                    let (start, len) = chunk_meta.byte_range();
+                    // A column chunk whose offset index was not loaded, as a page index
+                    // loaded for other columns leaves it, is read whole.
+                    if offset_index[idx].page_locations.is_empty() {
+                        page_start_offsets.push(None);
+                        return std::iter::once(start..start + len).collect();
+                    }
                     // If the first page does not start at the beginning of the column,
                     // then we need to also fetch a dictionary page.
                     let mut ranges: Vec<Range<u64>> = vec![];
-                    let (start, _len) = chunk_meta.byte_range();
                     match offset_index[idx].page_locations.first() {
                         Some(first) if first.offset as u64 != start => {
                             ranges.push(start..first.offset as u64);
@@ -105,7 +112,7 @@ impl InMemoryRowGroup<'_> {
                     } else {
                         ranges.extend(selection.scan_ranges(&offset_index[idx].page_locations));
                     }
-                    page_start_offsets.push(ranges.iter().map(|range| range.start).collect());
+                    page_start_offsets.push(Some(ranges.iter().map(|range| range.start).collect()));
 
                     ranges
                 })
@@ -140,7 +147,7 @@ impl InMemoryRowGroup<'_> {
     pub(crate) fn fill_column_chunks<I>(
         &mut self,
         projection: &ProjectionMask,
-        page_start_offsets: Option<Vec<Vec<u64>>>,
+        page_start_offsets: Option<Vec<Option<Vec<u64>>>>,
         chunk_data: I,
     ) where
         I: IntoIterator<Item = Bytes>,
@@ -157,21 +164,31 @@ impl InMemoryRowGroup<'_> {
                     continue;
                 }
 
-                if let Some(offsets) = page_start_offsets.next() {
-                    let mut chunks = Vec::with_capacity(offsets.len());
-                    for _ in 0..offsets.len() {
-                        chunks.push(chunk_data.next().unwrap());
+                let Some(offsets) = page_start_offsets.next() else {
+                    continue;
+                };
+                let Some(offsets) = offsets else {
+                    if let Some(data) = chunk_data.next() {
+                        *chunk = Some(Arc::new(ColumnChunkData::Dense {
+                            offset: metadata.column(idx).byte_range().0 as usize,
+                            data,
+                        }));
                     }
-
-                    *chunk = Some(Arc::new(ColumnChunkData::Sparse {
-                        length: metadata.column(idx).byte_range().1 as usize,
-                        data: offsets
-                            .into_iter()
-                            .map(|x| x as usize)
-                            .zip(chunks)
-                            .collect(),
-                    }))
+                    continue;
+                };
+                let mut chunks = Vec::with_capacity(offsets.len());
+                for _ in 0..offsets.len() {
+                    chunks.push(chunk_data.next().unwrap());
                 }
+
+                *chunk = Some(Arc::new(ColumnChunkData::Sparse {
+                    length: metadata.column(idx).byte_range().1 as usize,
+                    data: offsets
+                        .into_iter()
+                        .map(|x| x as usize)
+                        .zip(chunks)
+                        .collect(),
+                }))
             }
         } else {
             for (idx, chunk) in self.column_chunks.iter_mut().enumerate() {
