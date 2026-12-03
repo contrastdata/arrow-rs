@@ -17,6 +17,8 @@
   under the License.
 -->
 
+> **This is [Lakeserve](https://github.com/contrastdata/lakeserve)'s fork of arrow-rs.** Branch `lakeserve` is upstream 60.1.0 with the changes Lakeserve needs; Lakeserve builds against the tags of this branch that its `Cargo.toml` pins (such as `contrast-60.1.0-1`). For arrow-rs and Parquet itself, use [apache/arrow-rs](https://github.com/apache/arrow-rs). Changes to the fork go through pull requests against `lakeserve`; the rest of this README is upstream's.
+
 # Native Rust implementation of Apache Arrow and Apache Parquet
 
 Welcome to the [Rust][rust] implementation of [Apache Arrow], a popular
