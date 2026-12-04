@@ -139,6 +139,18 @@ pub(crate) fn from_thrift_page_stats(
                 .transpose()?;
             // Generic distinct count (count of distinct values occurring)
             let distinct_count = stats.distinct_count.map(|value| value as u64);
+            // Generic nan count for floating point types
+            let nan_count = stats
+                .nan_count
+                .map(|nan_count| {
+                    if nan_count < 0 {
+                        return Err(ParquetError::General(format!(
+                            "Statistics NaN count is negative {nan_count}",
+                        )));
+                    }
+                    Ok(nan_count as u64)
+                })
+                .transpose()?;
             // Whether or not statistics use deprecated min/max fields.
             let old_format = stats.min_value.is_none() && stats.max_value.is_none();
             // Generic min value as bytes.
@@ -230,19 +242,25 @@ pub(crate) fn from_thrift_page_stats(
                     };
                     Statistics::int96(min, max, distinct_count, null_count, old_format)
                 }
-                Type::FLOAT => Statistics::float(
-                    min.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
-                    max.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
-                    distinct_count,
-                    null_count,
-                    old_format,
+                Type::FLOAT => Statistics::Float(
+                    ValueStatistics::new(
+                        min.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
+                        max.map(|data| f32::from_le_bytes(data[..4].try_into().unwrap())),
+                        distinct_count,
+                        null_count,
+                        old_format,
+                    )
+                    .with_nan_count(nan_count),
                 ),
-                Type::DOUBLE => Statistics::double(
-                    min.map(|data| f64::from_le_bytes(data[..8].try_into().unwrap())),
-                    max.map(|data| f64::from_le_bytes(data[..8].try_into().unwrap())),
-                    distinct_count,
-                    null_count,
-                    old_format,
+                Type::DOUBLE => Statistics::Double(
+                    ValueStatistics::new(
+                        min.map(|data| f64::from_le_bytes(data[..8].try_into().unwrap())),
+                        max.map(|data| f64::from_le_bytes(data[..8].try_into().unwrap())),
+                        distinct_count,
+                        null_count,
+                        old_format,
+                    )
+                    .with_nan_count(nan_count),
                 ),
                 Type::BYTE_ARRAY => Statistics::ByteArray(
                     ValueStatistics::new(
@@ -263,6 +281,7 @@ pub(crate) fn from_thrift_page_stats(
                         null_count,
                         old_format,
                     )
+                    .with_nan_count(nan_count)
                     .with_max_is_exact(stats.is_max_value_exact.unwrap_or(false))
                     .with_min_is_exact(stats.is_min_value_exact.unwrap_or(false)),
                 ),
@@ -288,6 +307,11 @@ pub(crate) fn page_stats_to_thrift(stats: Option<&Statistics>) -> Option<PageSta
         .distinct_count_opt()
         .and_then(|value| i64::try_from(value).ok());
 
+    // record nan count if it can fit in i64
+    let nan_count = stats
+        .nan_count_opt()
+        .and_then(|value| i64::try_from(value).ok());
+
     let mut thrift_stats = PageStatistics {
         max: None,
         min: None,
@@ -297,6 +321,7 @@ pub(crate) fn page_stats_to_thrift(stats: Option<&Statistics>) -> Option<PageSta
         min_value: None,
         is_max_value_exact: None,
         is_min_value_exact: None,
+        nan_count,
     };
 
     // Get min/max if set.
@@ -448,6 +473,11 @@ impl Statistics {
         statistics_enum_func![self, null_count_opt]
     }
 
+    /// Returns NaN count for floating point types, if known.
+    pub fn nan_count_opt(&self) -> Option<u64> {
+        statistics_enum_func![self, nan_count_opt]
+    }
+
     /// Returns `true` if the min value is set, and is an exact min value.
     pub fn min_is_exact(&self) -> bool {
         statistics_enum_func![self, min_is_exact]
@@ -511,6 +541,8 @@ pub struct ValueStatistics<T> {
     // Distinct count could be omitted in some cases
     distinct_count: Option<u64>,
     null_count: Option<u64>,
+    // NaN count for floating point types
+    nan_count: Option<u64>,
 
     // Whether or not the min or max values are exact, or truncated.
     is_max_value_exact: bool,
@@ -541,6 +573,7 @@ impl<T> ValueStatistics<T> {
             max,
             distinct_count,
             null_count,
+            nan_count: None,
             is_min_max_deprecated,
             is_min_max_backwards_compatible: is_min_max_deprecated,
         }
@@ -578,6 +611,16 @@ impl<T> ValueStatistics<T> {
             is_min_max_backwards_compatible: backwards_compatible,
             ..self
         }
+    }
+
+    /// Returns NaN count for floating point types.
+    pub fn nan_count_opt(&self) -> Option<u64> {
+        self.nan_count
+    }
+
+    /// Set the NaN count for floating point types.
+    pub fn with_nan_count(self, nan_count: Option<u64>) -> Self {
+        Self { nan_count, ..self }
     }
 
     /// Returns min value of the statistics, if known.
@@ -729,6 +772,7 @@ mod tests {
             min_value: None,
             is_max_value_exact: None,
             is_min_value_exact: None,
+            nan_count: None,
         };
 
         from_thrift_page_stats(Type::INT32, Some(thrift_stats)).unwrap();
@@ -1050,6 +1094,7 @@ mod tests {
             min_value: None,
             is_max_value_exact: None,
             is_min_value_exact: None,
+            nan_count: None,
         };
         let err = from_thrift_page_stats(Type::BOOLEAN, Some(tstatistics)).unwrap_err();
         assert_eq!(
@@ -1103,6 +1148,7 @@ mod tests {
             min_value: None,
             is_max_value_exact: None,
             is_min_value_exact: None,
+            nan_count: None,
         };
 
         let err = from_thrift_page_stats(Type::INT96, Some(thrift_stats.clone())).unwrap_err();
@@ -1140,5 +1186,177 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_nan_count_float() {
+        let stats = Statistics::Float(
+            ValueStatistics::new(Some(1.0_f32), Some(5.0_f32), None, Some(0), false)
+                .with_nan_count(Some(3)),
+        );
+
+        assert_eq!(stats.nan_count_opt(), Some(3));
+
+        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
+        assert_eq!(thrift_stats.nan_count, Some(3));
+
+        let round_tripped = from_thrift_page_stats(Type::FLOAT, Some(thrift_stats))
+            .unwrap()
+            .unwrap();
+        assert_eq!(round_tripped.nan_count_opt(), Some(3));
+    }
+
+    #[test]
+    fn test_nan_count_double() {
+        let stats = Statistics::Double(
+            ValueStatistics::new(Some(1.0_f64), Some(5.0_f64), None, Some(0), false)
+                .with_nan_count(Some(5)),
+        );
+
+        assert_eq!(stats.nan_count_opt(), Some(5));
+
+        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
+        assert_eq!(thrift_stats.nan_count, Some(5));
+
+        let round_tripped = from_thrift_page_stats(Type::DOUBLE, Some(thrift_stats))
+            .unwrap()
+            .unwrap();
+        assert_eq!(round_tripped.nan_count_opt(), Some(5));
+    }
+
+    #[test]
+    fn test_nan_count_zero_and_all_nan() {
+        let zero = Statistics::Float(
+            ValueStatistics::new(Some(1.0_f32), Some(5.0_f32), None, Some(0), false)
+                .with_nan_count(Some(0)),
+        );
+        let thrift_stats = page_stats_to_thrift(Some(&zero)).unwrap();
+        assert_eq!(thrift_stats.nan_count, Some(0));
+        let round_tripped = from_thrift_page_stats(Type::FLOAT, Some(thrift_stats))
+            .unwrap()
+            .unwrap();
+        assert_eq!(round_tripped.nan_count_opt(), Some(0));
+
+        let all_nan = Statistics::Double(
+            ValueStatistics::<f64>::new(None, None, None, Some(1), false).with_nan_count(Some(4)),
+        );
+        let thrift_stats = page_stats_to_thrift(Some(&all_nan)).unwrap();
+        assert_eq!(thrift_stats.min_value, None);
+        assert_eq!(thrift_stats.max_value, None);
+        assert_eq!(thrift_stats.nan_count, Some(4));
+        let round_tripped = from_thrift_page_stats(Type::DOUBLE, Some(thrift_stats))
+            .unwrap()
+            .unwrap();
+        assert_eq!(round_tripped.min_bytes_opt(), None);
+        assert_eq!(round_tripped.max_bytes_opt(), None);
+        assert_eq!(round_tripped.nan_count_opt(), Some(4));
+    }
+
+    #[test]
+    fn test_nan_count_float16() {
+        let stats = Statistics::FixedLenByteArray(
+            ValueStatistics::new(
+                Some(FixedLenByteArray::from(vec![0x00, 0x3c])),
+                Some(FixedLenByteArray::from(vec![0x00, 0x40])),
+                None,
+                Some(0),
+                false,
+            )
+            .with_nan_count(Some(2)),
+        );
+        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
+        assert_eq!(thrift_stats.nan_count, Some(2));
+        let round_tripped = from_thrift_page_stats(Type::FIXED_LEN_BYTE_ARRAY, Some(thrift_stats))
+            .unwrap()
+            .unwrap();
+        assert_eq!(round_tripped.nan_count_opt(), Some(2));
+    }
+
+    #[test]
+    fn test_nan_count_none_for_non_float() {
+        let stats = Statistics::int32(Some(1), Some(100), None, Some(0), false);
+        assert_eq!(stats.nan_count_opt(), None);
+
+        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
+        assert_eq!(thrift_stats.nan_count, None);
+    }
+
+    #[test]
+    fn test_nan_count_backwards_compatible() {
+        let thrift_stats = PageStatistics {
+            min: None,
+            max: None,
+            min_value: Some(vec![0, 0, 0, 0]),
+            max_value: Some(vec![0, 0, 128, 63]),
+            null_count: Some(0),
+            distinct_count: None,
+            nan_count: None,
+            is_min_value_exact: None,
+            is_max_value_exact: None,
+        };
+
+        let stats = from_thrift_page_stats(Type::FLOAT, Some(thrift_stats))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(stats.nan_count_opt(), None);
+        assert_eq!(stats.min_bytes_opt(), Some(0.0_f32.as_bytes()));
+        assert_eq!(stats.max_bytes_opt(), Some(1.0_f32.as_bytes()));
+    }
+
+    #[test]
+    fn test_nan_count_negative() {
+        let thrift_stats = PageStatistics {
+            min: None,
+            max: None,
+            min_value: None,
+            max_value: None,
+            null_count: Some(0),
+            distinct_count: None,
+            nan_count: Some(-1),
+            is_min_value_exact: None,
+            is_max_value_exact: None,
+        };
+
+        let err = from_thrift_page_stats(Type::DOUBLE, Some(thrift_stats)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: Statistics NaN count is negative -1"
+        );
+    }
+
+    #[test]
+    fn test_nan_count_too_large() {
+        // u64::MAX can't fit in i64, so it is not written
+        let stats = Statistics::Float(
+            ValueStatistics::new(Some(1.0_f32), Some(2.0_f32), None, Some(0), false)
+                .with_nan_count(Some(u64::MAX)),
+        );
+
+        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
+        assert_eq!(thrift_stats.nan_count, None);
+    }
+
+    #[test]
+    fn test_nan_counts_in_column_index() {
+        use crate::file::metadata::ColumnIndexBuilder;
+
+        // floating-point columns: all pages must have Some(n)
+        let mut float_builder = ColumnIndexBuilder::new(Type::FLOAT);
+        float_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, Some(5));
+        float_builder.append(false, vec![0u8; 4], vec![255u8; 4], 2, Some(3));
+        float_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, Some(0));
+
+        let float_column_index = float_builder.build().unwrap();
+        assert_eq!(float_column_index.nan_counts(), Some(&vec![5, 3, 0]));
+
+        // other columns: all pages must have None
+        let mut int_builder = ColumnIndexBuilder::new(Type::INT32);
+        int_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, None);
+        int_builder.append(false, vec![0u8; 4], vec![255u8; 4], 2, None);
+        int_builder.append(false, vec![0u8; 4], vec![255u8; 4], 0, None);
+
+        let int_column_index = int_builder.build().unwrap();
+        assert_eq!(int_column_index.nan_counts(), None);
     }
 }
