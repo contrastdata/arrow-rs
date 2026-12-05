@@ -65,6 +65,7 @@ pub struct DataPageValues<T> {
     pub encoding: Encoding,
     pub min_value: Option<T>,
     pub max_value: Option<T>,
+    pub nan_count: Option<u64>,
     pub variable_length_bytes: Option<i64>,
 }
 
@@ -194,6 +195,7 @@ pub struct ColumnValueEncoderImpl<T: DataType> {
     statistics_enabled: EnabledStatistics,
     min_value: Option<T::T>,
     max_value: Option<T::T>,
+    nan_count: Option<u64>,
     bloom_filter: Option<Sbbf>,
     bloom_filter_target_fpp: f64,
     variable_length_bytes: Option<i64>,
@@ -201,11 +203,9 @@ pub struct ColumnValueEncoderImpl<T: DataType> {
 }
 
 impl<T: DataType> ColumnValueEncoderImpl<T> {
-    fn min_max(&self, values: &[T::T], value_indices: Option<&[usize]>) -> Option<(T::T, T::T)> {
-        match value_indices {
-            Some(indices) => get_min_max(&self.descr, indices.iter().map(|x| &values[*x])),
-            None => get_min_max(&self.descr, values.iter()),
-        }
+    fn is_floating_point_column(&self) -> bool {
+        matches!(self.descr.physical_type(), Type::FLOAT | Type::DOUBLE)
+            || self.descr.logical_type_ref() == Some(&LogicalType::Float16)
     }
 
     fn write_slice(&mut self, slice: &[T::T]) -> Result<()> {
@@ -215,9 +215,15 @@ impl<T: DataType> ColumnValueEncoderImpl<T> {
         {
             if let Some(accumulator) = self.geo_stats_accumulator.as_deref_mut() {
                 update_geo_stats_accumulator(accumulator, slice.iter());
-            } else if let Some((min, max)) = self.min_max(slice, None) {
-                update_min(&self.descr, &min, &mut self.min_value);
-                update_max(&self.descr, &max, &mut self.max_value);
+            } else {
+                let (min_max, nan_count) = get_min_max(&self.descr, slice.iter());
+                if let Some((min, max)) = min_max {
+                    update_min(&self.descr, &min, &mut self.min_value);
+                    update_max(&self.descr, &max, &mut self.max_value);
+                }
+                if self.is_floating_point_column() {
+                    *self.nan_count.get_or_insert(0) += nan_count;
+                }
             }
 
             if let Some(var_bytes) = T::T::variable_length_bytes(slice) {
@@ -279,6 +285,7 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
             bloom_filter_target_fpp,
             min_value: None,
             max_value: None,
+            nan_count: None,
             variable_length_bytes: None,
             geo_stats_accumulator,
         })
@@ -413,6 +420,7 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
             num_values: std::mem::take(&mut self.num_values),
             min_value: self.min_value.take(),
             max_value: self.max_value.take(),
+            nan_count: self.nan_count.take(),
             variable_length_bytes: self.variable_length_bytes.take(),
         })
     }
@@ -422,22 +430,30 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
     }
 }
 
-fn get_min_max<'a, T, I>(descr: &ColumnDescriptor, mut iter: I) -> Option<(T, T)>
+/// Returns the min and max of the non-NaN values in `iter`, and the number of NaNs.
+///
+/// The min and max are `None` if `iter` has no non-NaN values.
+fn get_min_max<'a, T, I>(descr: &ColumnDescriptor, mut iter: I) -> (Option<(T, T)>, u64)
 where
     T: ParquetValueType + 'a,
     I: Iterator<Item = &'a T>,
 {
+    let mut nan_count = 0;
     let first = loop {
-        let next = iter.next()?;
+        let Some(next) = iter.next() else {
+            return (None, nan_count);
+        };
         if !is_nan(descr, next) {
             break next;
         }
+        nan_count += 1;
     };
 
     let mut min = first;
     let mut max = first;
     for val in iter {
         if is_nan(descr, val) {
+            nan_count += 1;
             continue;
         }
         if compare_greater(descr, min, val) {
@@ -459,7 +475,7 @@ where
     let min = replace_zero(min, descr, -0.0);
     let max = replace_zero(max, descr, 0.0);
 
-    Some((min, max))
+    (Some((min, max)), nan_count)
 }
 
 #[inline]

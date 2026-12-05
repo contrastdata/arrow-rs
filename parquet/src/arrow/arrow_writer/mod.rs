@@ -3473,7 +3473,139 @@ mod tests {
                 assert!(column.offset_index_length().is_some());
                 assert!(column.column_index_offset().is_none());
                 assert!(column.column_index_length().is_none());
+                let stats = column.statistics().unwrap();
+                assert_eq!(stats.nan_count_opt(), Some(10));
+                assert!(stats.min_bytes_opt().is_none());
+                assert!(stats.max_bytes_opt().is_none());
             }
+        }
+    }
+
+    #[test]
+    fn check_page_offset_index_with_mixed_nan() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "col",
+            DataType::Float64,
+            true,
+        )]));
+
+        let mut out = Vec::with_capacity(1024);
+        let props = WriterProperties::builder()
+            .set_data_page_row_count_limit(10)
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut out, schema.clone(), Some(props))
+            .expect("Unable to write file");
+
+        // a page of NaN, a page of -NaN, a page of zeros and a mixed page
+        let pages = [
+            vec![f64::NAN; 10],
+            vec![-f64::NAN; 10],
+            vec![0_f64; 10],
+            vec![-1.0, 0.0, f64::NAN, -f64::NAN, 1.0],
+        ];
+        for page in pages {
+            let values = Arc::new(Float64Array::from(page));
+            let batch = RecordBatch::try_new(schema.clone(), vec![values]).unwrap();
+            writer.write(&batch).unwrap();
+        }
+
+        let file_meta_data = writer.close().unwrap();
+
+        let col_stats = file_meta_data
+            .row_group(0)
+            .column(0)
+            .statistics()
+            .expect("missing column chunk statistics");
+
+        assert_eq!(col_stats.nan_count_opt(), Some(22));
+        assert_eq!(col_stats.min_bytes_opt(), Some((-1.0f64).as_bytes()));
+        assert_eq!(col_stats.max_bytes_opt(), Some(1.0f64.as_bytes()));
+
+        // pages whose values are all NaN rule out a column index
+        let column = file_meta_data.row_group(0).column(0);
+        assert!(column.column_index_offset().is_none());
+    }
+
+    #[test]
+    fn check_nan_count_column_index_float_types() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f16", DataType::Float16, true),
+            Field::new("f32", DataType::Float32, true),
+            Field::new("f64", DataType::Float64, true),
+            Field::new("i64", DataType::Int64, true),
+        ]));
+        let floats = [
+            Some(1.0),
+            Some(f32::NAN),
+            None,
+            Some(2.0),
+            Some(-0.0),
+            Some(0.0),
+        ];
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float16Array::from_iter(
+                    floats.iter().map(|v| v.map(f16::from_f32)),
+                )),
+                Arc::new(Float32Array::from_iter(floats.iter().copied())),
+                Arc::new(Float64Array::from_iter(
+                    floats.iter().map(|v| v.map(f64::from)),
+                )),
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(2),
+                    None,
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        for dictionary in [true, false] {
+            let props = WriterProperties::builder()
+                .set_data_page_row_count_limit(3)
+                .set_write_batch_size(3)
+                .set_dictionary_enabled(dictionary)
+                .build();
+            let mut out = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut out, schema.clone(), Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            let file_meta_data = writer.close().unwrap();
+
+            let column_index = &file_meta_data.column_index().unwrap()[0];
+            for (idx, index) in column_index.iter().enumerate().take(3) {
+                assert_eq!(index.nan_counts(), Some(&vec![1, 0]), "column {idx}");
+                let stats = file_meta_data
+                    .row_group(0)
+                    .column(idx)
+                    .statistics()
+                    .unwrap();
+                assert_eq!(stats.nan_count_opt(), Some(1), "column {idx}");
+            }
+            assert_eq!(column_index[3].nan_counts(), None);
+            let stats = file_meta_data.row_group(0).column(3).statistics().unwrap();
+            assert_eq!(stats.nan_count_opt(), None);
+
+            // the second page holds [2.0, -0.0, 0.0]: min is -0.0 and max is +0.0 or above
+            match &column_index[2] {
+                ColumnIndexMetaData::DOUBLE(index) => {
+                    assert_eq!(index.min_value(0), Some(&1.0));
+                    assert_eq!(index.max_value(0), Some(&1.0));
+                    assert_eq!(index.min_value(1).unwrap().to_bits(), (-0.0f64).to_bits());
+                    assert_eq!(index.max_value(1), Some(&2.0));
+                }
+                _ => panic!("expected double column index"),
+            }
+
+            let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(out))
+                .unwrap()
+                .build()
+                .unwrap();
+            let read: Vec<_> = reader.map(|b| b.unwrap()).collect();
+            assert_eq!(read.iter().map(|b| b.num_rows()).sum::<usize>(), 6);
         }
     }
 
