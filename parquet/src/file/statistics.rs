@@ -1354,4 +1354,73 @@ mod tests {
         // Verify nan_counts field is None for non-float column
         assert_eq!(int_column_index.nan_counts(), None);
     }
+
+    #[test]
+    fn test_nan_count_zero_and_all_nan() {
+        let zero = Statistics::Float(
+            ValueStatistics::new(Some(1.0_f32), Some(5.0_f32), None, Some(0), false)
+                .with_nan_count(Some(0)),
+        );
+        let thrift_stats = page_stats_to_thrift(Some(&zero)).unwrap();
+        assert_eq!(thrift_stats.nan_count, Some(0));
+        let round_tripped = from_thrift_page_stats(Type::FLOAT, Some(thrift_stats))
+            .unwrap()
+            .unwrap();
+        assert_eq!(round_tripped.nan_count_opt(), Some(0));
+
+        let all_nan = Statistics::Double(
+            ValueStatistics::<f64>::new(None, None, None, Some(1), false).with_nan_count(Some(4)),
+        );
+        let thrift_stats = page_stats_to_thrift(Some(&all_nan)).unwrap();
+        assert_eq!(thrift_stats.min_value, None);
+        assert_eq!(thrift_stats.max_value, None);
+        assert_eq!(thrift_stats.nan_count, Some(4));
+        let round_tripped = from_thrift_page_stats(Type::DOUBLE, Some(thrift_stats))
+            .unwrap()
+            .unwrap();
+        assert_eq!(round_tripped.min_bytes_opt(), None);
+        assert_eq!(round_tripped.max_bytes_opt(), None);
+        assert_eq!(round_tripped.nan_count_opt(), Some(4));
+    }
+
+    #[test]
+    fn test_nan_count_float16() {
+        let stats = Statistics::FixedLenByteArray(
+            ValueStatistics::new(
+                Some(FixedLenByteArray::from(vec![0x00, 0x3c])),
+                Some(FixedLenByteArray::from(vec![0x00, 0x40])),
+                None,
+                Some(0),
+                false,
+            )
+            .with_nan_count(Some(2)),
+        );
+        let thrift_stats = page_stats_to_thrift(Some(&stats)).unwrap();
+        assert_eq!(thrift_stats.nan_count, Some(2));
+        let round_tripped = from_thrift_page_stats(Type::FIXED_LEN_BYTE_ARRAY, Some(thrift_stats))
+            .unwrap()
+            .unwrap();
+        assert_eq!(round_tripped.nan_count_opt(), Some(2));
+    }
+
+    #[test]
+    fn test_nan_count_negative() {
+        let thrift_stats = PageStatistics {
+            min: None,
+            max: None,
+            min_value: None,
+            max_value: None,
+            null_count: Some(0),
+            distinct_count: None,
+            nan_count: Some(-1),
+            is_min_value_exact: None,
+            is_max_value_exact: None,
+        };
+
+        let err = from_thrift_page_stats(Type::DOUBLE, Some(thrift_stats)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Parquet error: Statistics NaN count is negative -1"
+        );
+    }
 }

@@ -1230,6 +1230,12 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
         Ok(())
     }
 
+    /// Returns `true` if this column holds FLOAT, DOUBLE or FLOAT16 values
+    fn is_floating_point(&self) -> bool {
+        matches!(self.descr.physical_type(), Type::FLOAT | Type::DOUBLE)
+            || self.descr.logical_type_ref() == Some(&LogicalType::Float16)
+    }
+
     // For float columns, always provide Some(n), even if n is 0
     // For non-float columns, always provide None
     fn get_nan_count<T: ParquetValueType>(&self) -> Option<i64> {
@@ -1495,10 +1501,15 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
 
         self.column_metrics.num_column_nulls += self.page_metrics.num_page_nulls;
 
-        if let Some(nan_count) = values_data.nan_count {
+        // Floating point columns with statistics record their NaN count, even if zero, also
+        // for a page whose values are all null
+        let page_nan_count = (self.column_props.statistics_enabled != EnabledStatistics::None
+            && self.is_floating_point())
+        .then(|| values_data.nan_count.unwrap_or(0));
+        if let Some(nan_count) = page_nan_count {
             *self.column_metrics.num_column_nans.get_or_insert(0) += nan_count;
-            self.page_metrics.num_page_nans = Some(nan_count);
         }
+        self.page_metrics.num_page_nans = page_nan_count;
 
         let page_statistics = match (values_data.min_value, values_data.max_value) {
             (Some(min), Some(max)) => {
@@ -1514,7 +1525,7 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
                         Some(self.page_metrics.num_page_nulls),
                         false,
                     )
-                    .with_nan_count(values_data.nan_count),
+                    .with_nan_count(page_nan_count),
                 )
             }
             _ => None,
@@ -4261,6 +4272,270 @@ mod tests {
         } else {
             panic!("expecting Statistics::Double");
         }
+    }
+
+    /// Writes `values` in data pages of `page_rows` rows with page header statistics, and
+    /// returns the close result together with the data pages read back.
+    fn write_nan_count_pages<T: DataType>(
+        descr: ColumnDescriptor,
+        props: crate::file::properties::WriterPropertiesBuilder,
+        values: &[T::T],
+        def_levels: Option<&[i16]>,
+        page_rows: usize,
+    ) -> (ColumnCloseResult, Vec<Page>) {
+        let mut buf = Vec::new();
+        let mut write = TrackedWrite::new(&mut buf);
+        let page_writer = Box::new(SerializedPageWriter::new(&mut write));
+        let props = Arc::new(
+            props
+                .set_write_page_header_statistics(true)
+                .set_data_page_row_count_limit(page_rows)
+                .set_write_batch_size(page_rows)
+                .build(),
+        );
+        let column_writer = get_column_writer(Arc::new(descr), props, page_writer);
+        let mut writer = get_typed_column_writer::<T>(column_writer);
+        writer.write_batch(values, def_levels, None).unwrap();
+        let r = writer.close().unwrap();
+        drop(write);
+
+        let reader_props = ReaderProperties::builder()
+            .set_backward_compatible_lz4(false)
+            .set_read_page_statistics(true)
+            .build();
+        let reader = SerializedPageReader::new_with_properties(
+            Arc::new(Bytes::from(buf)),
+            &r.metadata,
+            r.rows_written as usize,
+            None,
+            Arc::new(reader_props),
+        )
+        .unwrap();
+        let pages = reader
+            .map(|page| page.unwrap())
+            .filter(|page| page.page_type() != PageType::DICTIONARY_PAGE)
+            .collect();
+        (r, pages)
+    }
+
+    fn page_nan_counts(pages: &[Page]) -> Vec<Option<u64>> {
+        pages
+            .iter()
+            .map(|page| page.statistics()?.nan_count_opt())
+            .collect()
+    }
+
+    #[test]
+    fn test_float_nan_count_pages_and_column_index() {
+        for dictionary in [true, false] {
+            for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+                let props = WriterProperties::builder()
+                    .set_dictionary_enabled(dictionary)
+                    .set_writer_version(version);
+                // pages: [1.0, NaN, 2.0, null], [3.0, -1.0, 0.5, 4.0], [null; 4]
+                let values = [1.0, f32::NAN, 2.0, 3.0, -1.0, 0.5, 4.0];
+                let def_levels = [1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0];
+                let (r, pages) = write_nan_count_pages::<FloatType>(
+                    get_test_column_descr::<FloatType>(1, 0),
+                    props,
+                    &values,
+                    Some(&def_levels),
+                    4,
+                );
+
+                assert_eq!(pages.len(), 3);
+                assert_eq!(page_nan_counts(&pages), [Some(1), Some(0), None]);
+                let Some(Statistics::Float(first)) = pages[0].statistics() else {
+                    panic!("expecting float page statistics");
+                };
+                assert_eq!(first.min_opt(), Some(&1.0));
+                assert_eq!(first.max_opt(), Some(&2.0));
+                assert_eq!(first.null_count_opt(), Some(1));
+
+                let column_index = r.column_index.as_ref().unwrap();
+                assert!(matches!(column_index, ColumnIndexMetaData::FLOAT(_)));
+                assert_eq!(column_index.nan_counts(), Some(&vec![1, 0, 0]));
+                assert_eq!(column_index.nan_count(1), Some(0));
+
+                let Some(Statistics::Float(stats)) = r.metadata.statistics() else {
+                    panic!("expecting float chunk statistics");
+                };
+                assert_eq!(stats.nan_count_opt(), Some(1));
+                assert_eq!(stats.null_count_opt(), Some(5));
+                assert_eq!(stats.min_opt(), Some(&-1.0));
+                assert_eq!(stats.max_opt(), Some(&4.0));
+            }
+        }
+    }
+
+    #[test]
+    fn test_all_nan_page_has_nan_count_and_nan_bounds() {
+        for dictionary in [true, false] {
+            let props = WriterProperties::builder().set_dictionary_enabled(dictionary);
+            // pages: [NaN, NaN, null, NaN], [1.0, 2.0, 3.0, 4.0]
+            let values = [f64::NAN, f64::NAN, f64::NAN, 1.0, 2.0, 3.0, 4.0];
+            let def_levels = [1, 1, 0, 1, 1, 1, 1, 1];
+            let (r, pages) = write_nan_count_pages::<DoubleType>(
+                get_test_column_descr::<DoubleType>(1, 0),
+                props,
+                &values,
+                Some(&def_levels),
+                4,
+            );
+
+            // With the IEEE 754 total order, a page whose values are all NaN has NaN bounds,
+            // which its column index holds too
+            assert_eq!(pages.len(), 2);
+            let Some(Statistics::Double(all_nan)) = pages[0].statistics() else {
+                panic!("expecting double page statistics");
+            };
+            assert!(all_nan.min_opt().unwrap().is_nan());
+            assert!(all_nan.max_opt().unwrap().is_nan());
+            assert_eq!(all_nan.nan_count_opt(), Some(3));
+            assert_eq!(all_nan.null_count_opt(), Some(1));
+            assert_eq!(page_nan_counts(&pages), [Some(3), Some(0)]);
+            assert_eq!(r.column_index.unwrap().nan_counts(), Some(&vec![3, 0]));
+
+            let Some(Statistics::Double(stats)) = r.metadata.statistics() else {
+                panic!("expecting double chunk statistics");
+            };
+            assert_eq!(stats.nan_count_opt(), Some(3));
+            assert_eq!(stats.min_opt(), Some(&1.0));
+            assert_eq!(stats.max_opt(), Some(&4.0));
+        }
+    }
+
+    #[test]
+    fn test_float16_nan_count_pages_and_column_index() {
+        let values = [
+            f16::ONE,
+            f16::NAN,
+            f16::from_f32(-2.0),
+            f16::NAN,
+            f16::from_f32(0.5),
+            f16::from_f32(3.5),
+        ]
+        .into_iter()
+        .map(|v| ByteArray::from(v).into())
+        .collect::<Vec<FixedLenByteArray>>();
+        let (r, pages) = write_nan_count_pages::<FixedLenByteArrayType>(
+            get_test_float16_column_descr(0, 0),
+            WriterProperties::builder(),
+            &values,
+            None,
+            4,
+        );
+
+        assert_eq!(page_nan_counts(&pages), [Some(2), Some(0)]);
+        let column_index = r.column_index.as_ref().unwrap();
+        assert!(matches!(
+            column_index,
+            ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(_)
+        ));
+        assert_eq!(column_index.nan_counts(), Some(&vec![2, 0]));
+
+        let Some(Statistics::FixedLenByteArray(stats)) = r.metadata.statistics() else {
+            panic!("expecting fixed length byte array chunk statistics");
+        };
+        assert_eq!(stats.nan_count_opt(), Some(2));
+        assert_eq!(
+            stats.min_opt().unwrap(),
+            &ByteArray::from(f16::from_f32(-2.0))
+        );
+        assert_eq!(
+            stats.max_opt().unwrap(),
+            &ByteArray::from(f16::from_f32(3.5))
+        );
+    }
+
+    #[test]
+    fn test_float_nan_count_all_null_chunk() {
+        let (r, pages) = write_nan_count_pages::<FloatType>(
+            get_test_column_descr::<FloatType>(1, 0),
+            WriterProperties::builder(),
+            &[],
+            Some(&[0, 0, 0]),
+            4,
+        );
+        assert_eq!(page_nan_counts(&pages), [None]);
+        assert_eq!(r.column_index.unwrap().nan_counts(), Some(&vec![0]));
+        let stats = r.metadata.statistics().unwrap();
+        assert_eq!(stats.nan_count_opt(), Some(0));
+        assert_eq!(stats.null_count_opt(), Some(3));
+        assert!(stats.min_bytes_opt().is_none());
+    }
+
+    #[test]
+    fn test_float_nan_count_chunk_statistics_only() {
+        let props = WriterProperties::builder().set_statistics_enabled(EnabledStatistics::Chunk);
+        let (r, pages) = write_nan_count_pages::<DoubleType>(
+            get_test_column_descr::<DoubleType>(0, 0),
+            props,
+            &[1.0, f64::NAN, 2.0, 3.0, f64::NAN],
+            None,
+            2,
+        );
+        assert!(pages.iter().all(|page| page.statistics().is_none()));
+        assert!(r.column_index.is_none());
+        assert_eq!(r.metadata.statistics().unwrap().nan_count_opt(), Some(2));
+
+        let props = WriterProperties::builder().set_statistics_enabled(EnabledStatistics::None);
+        let (r, _) = write_nan_count_pages::<DoubleType>(
+            get_test_column_descr::<DoubleType>(0, 0),
+            props,
+            &[1.0, f64::NAN],
+            None,
+            2,
+        );
+        assert!(r.metadata.statistics().is_none());
+    }
+
+    fn assert_no_nan_counts<T: DataType>(descr: ColumnDescriptor, values: &[T::T]) {
+        let (r, pages) =
+            write_nan_count_pages::<T>(descr, WriterProperties::builder(), values, None, 2);
+        let stats = r.metadata.statistics().unwrap();
+        assert!(stats.min_bytes_opt().is_some());
+        assert_eq!(stats.nan_count_opt(), None);
+        assert!(!pages.is_empty());
+        for page in &pages {
+            let stats = page.statistics().unwrap();
+            assert!(stats.min_bytes_opt().is_some());
+            assert_eq!(stats.nan_count_opt(), None);
+        }
+        assert_eq!(r.column_index.unwrap().nan_counts(), None);
+    }
+
+    #[test]
+    fn test_nan_count_not_written_for_other_types() {
+        assert_no_nan_counts::<BoolType>(
+            get_test_column_descr::<BoolType>(0, 0),
+            &[true, false, true],
+        );
+        assert_no_nan_counts::<Int32Type>(get_test_column_descr::<Int32Type>(0, 0), &[1, -2, 3]);
+        assert_no_nan_counts::<Int64Type>(get_test_column_descr::<Int64Type>(0, 0), &[1, -2, 3]);
+        assert_no_nan_counts::<Int96Type>(
+            get_test_column_descr::<Int96Type>(0, 0),
+            &[Int96::from(vec![1, 2, 3]), Int96::from(vec![4, 5, 6])],
+        );
+        assert_no_nan_counts::<ByteArrayType>(
+            get_test_column_descr::<ByteArrayType>(0, 0),
+            &["a".into(), "zz".into(), "m".into()],
+        );
+        assert_no_nan_counts::<FixedLenByteArrayType>(
+            get_test_column_descr::<FixedLenByteArrayType>(0, 0),
+            &[ByteArray::from("a").into(), ByteArray::from("z").into()],
+        );
+        assert_no_nan_counts::<Int32Type>(
+            get_test_decimals_column_descr::<Int32Type>(0, 0),
+            &[100, -100, 5],
+        );
+        assert_no_nan_counts::<FixedLenByteArrayType>(
+            get_test_decimals_column_descr::<FixedLenByteArrayType>(0, 0),
+            &[
+                ByteArray::from(vec![0u8; 16]).into(),
+                ByteArray::from(vec![255u8; 16]).into(),
+            ],
+        );
     }
 
     #[test]

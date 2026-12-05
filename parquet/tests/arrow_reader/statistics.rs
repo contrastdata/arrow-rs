@@ -3037,6 +3037,295 @@ fn bool_arrow_and_parquet_schema() -> (SchemaRef, SchemaDescPtr) {
     (arrow_schema, parquet_schema)
 }
 
+/////// NaN COUNTS ///////
+
+/// Writes `batch` with 6 rows per row group and 3 rows per data page
+fn write_nan_count_file(batch: &RecordBatch, dictionary: bool) -> bytes::Bytes {
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(6))
+        .set_data_page_row_count_limit(3)
+        .set_write_batch_size(3)
+        .set_dictionary_enabled(dictionary)
+        .build();
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+    bytes::Bytes::from(buf)
+}
+
+fn read_with_page_index(data: bytes::Bytes) -> ParquetRecordBatchReaderBuilder<bytes::Bytes> {
+    let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::from(true));
+    ParquetRecordBatchReaderBuilder::try_new_with_options(data, options).unwrap()
+}
+
+fn nan_count_converter<'a>(
+    builder: &'a ParquetRecordBatchReaderBuilder<bytes::Bytes>,
+    column: &str,
+) -> StatisticsConverter<'a> {
+    StatisticsConverter::try_new(column, builder.schema(), builder.parquet_schema()).unwrap()
+}
+
+fn page_nan_counts(
+    builder: &ParquetRecordBatchReaderBuilder<bytes::Bytes>,
+    column: &str,
+) -> UInt64Array {
+    let metadata = builder.metadata();
+    let row_groups: Vec<usize> = (0..metadata.num_row_groups()).collect();
+    nan_count_converter(builder, column)
+        .data_page_nan_counts(metadata.page_index().unwrap().as_ref(), &row_groups)
+        .unwrap()
+}
+
+#[test]
+fn test_nan_counts_roundtrip() {
+    let floats = [
+        Some(1.0),
+        Some(f32::NAN),
+        Some(2.0),
+        Some(3.0),
+        Some(4.0),
+        None,
+        Some(f32::NAN),
+        Some(5.0),
+        Some(f32::NAN),
+        Some(6.0),
+        Some(7.0),
+        Some(8.0),
+    ];
+    let f32_values: Float32Array = floats.iter().copied().collect();
+    let f64_values: Float64Array = floats.iter().map(|v| v.map(f64::from)).collect();
+    let f16_values: Float16Array = floats.iter().map(|v| v.map(f16::from_f32)).collect();
+    let i32_values: Int32Array = (0..12).map(Some).collect();
+    let utf8_values: StringArray = (0..12).map(|i| Some(i.to_string())).collect();
+    let decimal_values = Decimal128Array::from_iter_values(0..12)
+        .with_precision_and_scale(20, 2)
+        .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("f32", Arc::new(f32_values) as ArrayRef),
+        ("f64", Arc::new(f64_values) as ArrayRef),
+        ("f16", Arc::new(f16_values) as ArrayRef),
+        ("i32", Arc::new(i32_values) as ArrayRef),
+        ("utf8", Arc::new(utf8_values) as ArrayRef),
+        ("decimal", Arc::new(decimal_values) as ArrayRef),
+    ])
+    .unwrap();
+
+    for dictionary in [true, false] {
+        let builder = read_with_page_index(write_nan_count_file(&batch, dictionary));
+        let metadata = builder.metadata();
+        assert_eq!(metadata.num_row_groups(), 2);
+
+        for column in ["f32", "f64", "f16"] {
+            let converter = nan_count_converter(&builder, column);
+            assert_eq!(
+                converter
+                    .row_group_nan_counts(metadata.row_groups())
+                    .unwrap(),
+                UInt64Array::from(vec![1, 2]),
+                "{column}"
+            );
+            assert_eq!(
+                page_nan_counts(&builder, column),
+                UInt64Array::from(vec![1, 0, 2, 0]),
+                "{column}"
+            );
+            let mins = converter.row_group_mins(metadata.row_groups()).unwrap();
+            let maxes = converter.row_group_maxes(metadata.row_groups()).unwrap();
+            let mins = arrow::compute::cast(&mins, &DataType::Float64).unwrap();
+            let maxes = arrow::compute::cast(&maxes, &DataType::Float64).unwrap();
+            assert_eq!(
+                mins.as_ref(),
+                &Float64Array::from(vec![1.0, 5.0]),
+                "{column}"
+            );
+            assert_eq!(
+                maxes.as_ref(),
+                &Float64Array::from(vec![4.0, 8.0]),
+                "{column}"
+            );
+        }
+
+        for column in ["i32", "utf8", "decimal"] {
+            let converter = nan_count_converter(&builder, column);
+            assert_eq!(
+                converter
+                    .row_group_nan_counts(metadata.row_groups())
+                    .unwrap(),
+                UInt64Array::from(vec![None, None]),
+                "{column}"
+            );
+            assert_eq!(
+                page_nan_counts(&builder, column),
+                UInt64Array::from(vec![None, None, None, None]),
+                "{column}"
+            );
+            for row_group in metadata.row_groups() {
+                let stats = row_group.column(converter.parquet_column_index().unwrap());
+                assert_eq!(stats.statistics().unwrap().nan_count_opt(), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_nan_counts_all_nan_row_group() {
+    let values: Float64Array = [
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+        1.0,
+        2.0,
+        3.0,
+        f64::NAN,
+        4.0,
+        5.0,
+    ]
+    .into_iter()
+    .map(Some)
+    .collect();
+    let batch = RecordBatch::try_from_iter([("f64", Arc::new(values) as ArrayRef)]).unwrap();
+
+    for dictionary in [true, false] {
+        let builder = read_with_page_index(write_nan_count_file(&batch, dictionary));
+        let metadata = builder.metadata();
+        let converter = nan_count_converter(&builder, "f64");
+
+        assert_eq!(
+            converter
+                .row_group_nan_counts(metadata.row_groups())
+                .unwrap(),
+            UInt64Array::from(vec![6, 1])
+        );
+        // With the IEEE 754 total order (arrow-rs 60), the bounds of a row group whose values
+        // are all NaN are NaN, and its pages, whose bounds are NaN too, have a column index.
+        let mins = converter.row_group_mins(metadata.row_groups()).unwrap();
+        let mins = mins.as_any().downcast_ref::<Float64Array>().unwrap();
+        assert!(mins.value(0).is_nan());
+        assert_eq!(mins.value(1), 1.0);
+        let maxes = converter.row_group_maxes(metadata.row_groups()).unwrap();
+        let maxes = maxes.as_any().downcast_ref::<Float64Array>().unwrap();
+        assert!(maxes.value(0).is_nan());
+        assert_eq!(maxes.value(1), 5.0);
+
+        let page_index = metadata.page_index().unwrap();
+        assert_eq!(
+            page_index.column_index(0, 0).unwrap().nan_counts(),
+            Some(&vec![3, 3])
+        );
+        assert_eq!(
+            page_index.column_index(1, 0).unwrap().nan_counts(),
+            Some(&vec![0, 1])
+        );
+        assert_eq!(
+            page_nan_counts(&builder, "f64"),
+            UInt64Array::from(vec![3, 3, 0, 1])
+        );
+
+        let reader = builder.build().unwrap();
+        let read: Vec<RecordBatch> = reader.map(|batch| batch.unwrap()).collect();
+        assert_eq!(read.iter().map(|b| b.num_rows()).sum::<usize>(), 12);
+    }
+}
+
+#[test]
+fn test_nan_count_missing_reads_none() {
+    use parquet::file::metadata::{
+        FileMetaData, ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter,
+    };
+    use parquet::schema::types::Type as ParquetType;
+
+    let arrow_schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
+    let parquet_schema = ParquetType::group_type_builder("schema")
+        .with_fields(vec![Arc::new(
+            ParquetType::primitive_type_builder("f", parquet::basic::Type::DOUBLE)
+                .build()
+                .unwrap(),
+        )])
+        .build()
+        .unwrap();
+    let parquet_schema = Arc::new(SchemaDescriptor::new(Arc::new(parquet_schema)));
+
+    // statistics as written before nan_count existed
+    let stats = Statistics::double(Some(1.0), Some(2.0), None, Some(0), false);
+    let column_chunk = ColumnChunkMetaData::builder(parquet_schema.column(0))
+        .set_num_values(2)
+        .set_statistics(stats)
+        .build()
+        .unwrap();
+    let row_group = RowGroupMetaData::builder(parquet_schema.clone())
+        .set_num_rows(2)
+        .set_column_metadata(vec![column_chunk])
+        .build()
+        .unwrap();
+    let file_metadata = FileMetaData::new(1, 2, None, None, parquet_schema.clone(), None);
+    let metadata = ParquetMetaData::new(file_metadata, vec![row_group]);
+
+    let mut buf = Vec::new();
+    ParquetMetaDataWriter::new(&mut buf, &metadata)
+        .finish()
+        .unwrap();
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&bytes::Bytes::from(buf))
+        .unwrap();
+
+    let stats = metadata.row_group(0).column(0).statistics().unwrap();
+    assert_eq!(stats.nan_count_opt(), None);
+    assert_eq!(
+        stats.min_bytes_opt(),
+        Some(1.0_f64.to_le_bytes().as_slice())
+    );
+
+    let converter = StatisticsConverter::try_new("f", &arrow_schema, &parquet_schema).unwrap();
+    assert_eq!(
+        converter
+            .row_group_nan_counts(metadata.row_groups())
+            .unwrap(),
+        UInt64Array::from(vec![None])
+    );
+}
+
+/// arrow-rs 60 and later write the IEEE_754_TOTAL_ORDER column order (union field 2)
+/// for floating point columns
+#[test]
+fn test_unknown_column_order_opens() {
+    use parquet::basic::ColumnOrder;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    let values: Float64Array = [1.0, f64::NAN, 3.0].into_iter().map(Some).collect();
+    let batch = RecordBatch::try_from_iter([("f64", Arc::new(values) as ArrayRef)]).unwrap();
+    let mut data = write_nan_count_file(&batch, false).to_vec();
+
+    // The footer ends with the column_orders list holding one IEEE_754_TOTAL_ORDER union,
+    // followed by the end of FileMetaData: list header, field 2 header, empty struct, union
+    // end, struct end. Field 4 is a column order this reader does not know.
+    let metadata_end = data.len() - 8;
+    assert_eq!(
+        &data[metadata_end - 5..metadata_end],
+        &[0x1C, 0x2C, 0x00, 0x00, 0x00]
+    );
+    data[metadata_end - 4] = 0x4C;
+    let data = bytes::Bytes::from(data);
+
+    let reader = SerializedFileReader::new(data.clone()).unwrap();
+    let file_metadata = reader.metadata().file_metadata();
+    assert_eq!(file_metadata.column_order(0), ColumnOrder::UNKNOWN);
+    let stats = reader
+        .metadata()
+        .row_group(0)
+        .column(0)
+        .statistics()
+        .unwrap();
+    assert_eq!(stats.nan_count_opt(), Some(1));
+
+    let builder = read_with_page_index(data);
+    let read: Vec<RecordBatch> = builder.build().unwrap().map(|b| b.unwrap()).collect();
+    assert_eq!(read.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+}
+
 /////// NEGATIVE TESTS ///////
 // column not found
 #[tokio::test]
